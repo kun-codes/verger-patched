@@ -59,6 +59,38 @@ pub fn resource_uris(map: &str, name: &str) -> Vec<String> {
     v
 }
 
+/// Windows.Foundation.Uri.EscapeComponent: everything but the unreserved characters becomes %XX of its UTF-8 bytes.
+pub fn escape_component(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || b"-._~".contains(&b) { out.push(b as char); } else { out.push_str(&format!("%{b:02X}")); }
+    }
+    out
+}
+
+/// Windows.Foundation.Uri.UnescapeComponent. Runs of %XX that are not valid UTF-8 stay as they are.
+pub fn unescape_component(s: &str) -> String {
+    let (b, mut out, mut i) = (s.as_bytes(), String::with_capacity(s.len()), 0);
+    let hex = |i: usize| -> Option<u8> {
+        if b.get(i) != Some(&b'%') { return None; }
+        let d = |c: &u8| (*c as char).to_digit(16);
+        Some((d(b.get(i + 1)?)? << 4 | d(b.get(i + 2)?)?) as u8)
+    };
+    while i < b.len() {
+        let start = i;
+        let mut run = Vec::new();
+        while let Some(v) = hex(i) { run.push(v); i += 3; }
+        if run.is_empty() {
+            let c = s[i..].chars().next().unwrap();
+            out.push(c);
+            i += c.len_utf8();
+        } else {
+            match String::from_utf8(run) { Ok(t) => out.push_str(&t), Err(_) => out.push_str(&s[start..i]) }
+        }
+    }
+    out
+}
+
 pub fn unique_name(name: &str, taken: impl Fn(&str) -> bool) -> String {
     if !taken(name) { return name.to_string(); }
     let (stem, ext) = match name.rfind('.') { Some(i) if i > 0 => (&name[..i], &name[i..]), _ => (name, "") };
@@ -67,6 +99,18 @@ pub fn unique_name(name: &str, taken: impl Fn(&str) -> bool) -> String {
 
 #[cfg(test)]
 mod tests {
+    use super::{escape_component, unescape_component};
+    #[test]
+    fn components() {
+        assert_eq!(escape_component("a b/ç~é.-_%"), "a%20b%2F%C3%A7~%C3%A9.-_%25");
+        assert_eq!(unescape_component("a%20b%2F%C3%A7~%c3%a9.-_%25"), "a b/ç~é.-_%");
+        assert_eq!(unescape_component("100%"), "100%");
+        assert_eq!(unescape_component("%zz%4"), "%zz%4");
+        assert_eq!(unescape_component("x%FFy%41"), "x%FFyA");
+        assert_eq!(unescape_component("ğ%"), "ğ%");
+        assert_eq!(unescape_component(""), "");
+        for s in ["", "plain", "https://a/b?c=d&e=%20", "日本 語", "%%%", "🎵"] { assert_eq!(unescape_component(&escape_component(s)), s); }
+    }
     #[test]
     fn unique() {
         assert_eq!(super::unique_name("a.txt", |_| false), "a.txt");

@@ -1,5 +1,6 @@
 import os, signal, socket, subprocess, sys, threading
 from gi.repository import Gio, GLib
+import quality
 
 XML = """<node>
 <interface name="org.mpris.MediaPlayer2">
@@ -30,7 +31,7 @@ BUTTON = {"Play": 0, "Pause": 1, "Stop": 2, "Next": 6, "Previous": 7}
 
 sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
 sock.bind(("127.0.0.1", 0))
-state = {"peer": None, "status": "Stopped", "meta": ("", "", "", ""), "track": 0, "conn": None}
+state = {"peer": None, "status": "Stopped", "meta": ("", "", "", ""), "track": 0, "conn": None, "quality": None}
 
 
 def metadata():
@@ -72,7 +73,12 @@ def get(conn, sender, path, iface, name):
 
 
 def received(fd, cond):
-    data, state["peer"] = sock.recvfrom(65536)
+    data, peer = sock.recvfrom(65536)
+    if data.startswith(b"format\n"):    # from the audio process, see logging.rs
+        if state["quality"]:
+            state["quality"].format(data[7:].decode("utf-8", "replace"))
+        return True
+    state["peer"] = peer
     parts = data.decode("utf-8", "replace").split("\n")
     if len(parts) != 5:
         return True
@@ -80,6 +86,8 @@ def received(fd, cond):
     if meta != state["meta"]:
         state["track"] += 1
     state["status"], state["meta"] = status, meta
+    if state["quality"]:
+        state["quality"].status(status == "Playing")
     if state["conn"]:
         changed = {k: prop(PLAYER, k) for k in ("PlaybackStatus", "Metadata", "CanGoNext", "CanGoPrevious", "CanPlay", "CanPause")}
         state["conn"].emit_signal(None, PATH, "org.freedesktop.DBus.Properties", "PropertiesChanged",
@@ -91,6 +99,8 @@ def acquired(conn, name):
     state["conn"] = conn
     for i in Gio.DBusNodeInfo.new_for_xml(XML).interfaces:
         conn.register_object(PATH, i, call, get, None)
+    if os.environ.get("VERGER_QUALITY", "1") != "0":
+        state["quality"] = quality.Quality(conn)
 
 
 signal.signal(signal.SIGINT, signal.SIG_IGN)

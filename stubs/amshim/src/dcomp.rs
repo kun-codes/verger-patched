@@ -5,6 +5,28 @@ pub fn insert_index(children: &[usize], insert_above: bool, reference: Option<us
     }
 }
 
+/// 2D affine matrix in the order of D2D1_MATRIX_3X2_F: x' = x*m[0] + y*m[2] + m[4], y' = x*m[1] + y*m[3] + m[5].
+pub type Affine = [f32; 6];
+/// "No limit" for clip rectangles.
+pub const FAR: f32 = 2097152.0;
+
+/// First `a`, then `b`.
+pub fn mul(a: &Affine, b: &Affine) -> Affine {
+    [a[0] * b[0] + a[1] * b[2], a[0] * b[1] + a[1] * b[3], a[2] * b[0] + a[3] * b[2], a[2] * b[1] + a[3] * b[3],
+     a[4] * b[0] + a[5] * b[2] + b[4], a[4] * b[1] + a[5] * b[3] + b[5]]
+}
+/// The rectangle around the transformed rectangle.
+pub fn bounds(m: &Affine, r: [f32; 4]) -> [f32; 4] {
+    let p = [(r[0], r[1]), (r[2], r[1]), (r[0], r[3]), (r[2], r[3])].map(|(x, y)| (x * m[0] + y * m[2] + m[4], x * m[1] + y * m[3] + m[5]));
+    let f = |v: fn(&(f32, f32)) -> f32, g: fn(f32, f32) -> f32| p[1..].iter().map(v).fold(v(&p[0]), g);
+    [f(|p| p.0, f32::min), f(|p| p.1, f32::min), f(|p| p.0, f32::max), f(|p| p.1, f32::max)]
+}
+/// Whole pixels when the matrix only moves.
+pub fn translation(m: &Affine) -> Option<(i32, i32)> {
+    let near = |a: f32, b: f32| (a - b).abs() < 1e-4;
+    (near(m[0], 1.0) && near(m[1], 0.0) && near(m[2], 0.0) && near(m[3], 1.0)).then(|| (m[4].round() as i32, m[5].round() as i32))
+}
+
 pub fn clip_copy(x: i32, y: i32, sw: u32, sh: u32, bw: u32, bh: u32) -> Option<(u32, u32, [u32; 4])> {
     let (l, t) = ((-x).max(0), (-y).max(0));
     let r = (sw as i64).min(bw as i64 - x as i64);
@@ -36,7 +58,8 @@ pub use win::*;
 
 #[cfg(windows)]
 mod win {
-    use super::{bmp, clip_copy, insert_index};
+    use super::{bmp, bounds, clip_copy, insert_index, mul, translation, Affine, FAR};
+    use crate::geom::Rect;
     use crate::com::*;
     use crate::diag::trace;
     use std::ffi::c_void;
@@ -69,13 +92,14 @@ mod win {
     const FMT_B8G8R8A8: u32 = 87;
 
     #[link(name = "user32")]
-    extern "system" { fn GetClientRect(h: *mut c_void, r: *mut [i32; 4]) -> i32; fn GetClassNameW(h: *mut c_void, b: *mut u16, n: i32) -> i32; fn InternalGetWindowText(h: *mut c_void, b: *mut u16, n: i32) -> i32; fn GetAncestor(h: *mut c_void, f: u32) -> *mut c_void; fn IsWindowVisible(h: *mut c_void) -> i32; }
+    extern "system" { fn GetClientRect(h: *mut c_void, r: *mut [i32; 4]) -> i32; fn GetClassNameW(h: *mut c_void, b: *mut u16, n: i32) -> i32; fn InternalGetWindowText(h: *mut c_void, b: *mut u16, n: i32) -> i32; fn GetAncestor(h: *mut c_void, f: u32) -> *mut c_void; fn IsWindowVisible(h: *mut c_void) -> i32; fn PostMessageW(h: *mut c_void, msg: u32, w: usize, l: isize) -> i32; }
     #[link(name = "kernel32")]
     extern "system" {
         fn QueryPerformanceCounter(v: *mut i64) -> i32;
         fn QueryPerformanceFrequency(v: *mut i64) -> i32;
         fn CreateEventW(a: *mut c_void, manual: i32, init: i32, name: *const u16) -> *mut c_void;
         fn SetEvent(h: *mut c_void) -> i32;
+        fn CloseHandle(h: *mut c_void) -> i32;
         fn GetCurrentProcess() -> *mut c_void;
         fn DuplicateHandle(sp: *mut c_void, h: *mut c_void, tp: *mut c_void, out: *mut *mut c_void, access: u32, inherit: i32, opts: u32) -> i32;
         fn LoadLibraryW(name: *const u16) -> *mut c_void;
@@ -145,7 +169,7 @@ mod win {
     unsafe fn hidden(e: &Option<Own>) -> bool { e.as_ref().is_some_and(|e| f32::from_bits(data::<Effect>(e.0).opacity.load(Ordering::Relaxed)) <= 0.0) }
 
     struct Tex { tex: Own, w: u32, h: u32 }
-    struct Surface { d3d: Own, fmt: u32, tex: Mutex<Tex> }
+    struct Surface { d3d: Own, fmt: u32, tex: Mutex<Tex>, opaque: bool, external: Option<Mutex<Affine>> }
 
     unsafe fn texture(d3d: *mut Obj, w: u32, h: u32, fmt: u32) -> Result<Own, Hr> {
         #[repr(C)]
@@ -227,7 +251,7 @@ mod win {
         trace(&format!("dcomp CreateSurface {w}x{h} fmt {fmt}"));
         let fmt = if fmt == 0 { FMT_B8G8R8A8 } else { fmt };
         match texture(d3d.0, w, h, fmt) {
-            Ok(tex) => { *out = new_com(&SURFACE_VTBL, Surface { d3d: d3d.clone(), fmt, tex: Mutex::new(Tex { tex, w, h }) }); S_OK }
+            Ok(tex) => { *out = new_com(&SURFACE_VTBL, Surface { d3d: d3d.clone(), fmt, tex: Mutex::new(Tex { tex, w, h }), opaque: false, external: None }); S_OK }
             Err(hr) => { *out = std::ptr::null_mut(); hr }
         }
     }
@@ -260,7 +284,8 @@ mod win {
     ]);
 
     #[derive(Default)]
-    struct VisualState { x: f32, y: f32, content: Option<Own>, children: Vec<Own>, portal: Option<usize>, effect: Option<Own> }
+    struct VisualState { x: f32, y: f32, content: Option<Own>, children: Vec<Own>, portal: Option<usize>, effect: Option<Own>,
+        transform: Option<Own>, clip: Option<Own>, opacity: Option<f32>, gone: bool }
     struct Visual { st: Mutex<VisualState> }
 
     unsafe extern "system" fn v_qi(o: *mut Obj, iid: *const Guid, out: *mut *mut Obj) -> Hr {
@@ -279,6 +304,80 @@ mod win {
             trace("dcomp SetContent: unsupported content (not one of our surfaces)");
             None
         };
+        S_OK
+    }
+    unsafe extern "system" fn v_transform(o: *mut Obj, t: *mut Obj) -> Hr {
+        let _dl = crate::d2d::D2dLock::new();
+        if !t.is_null() && !is_matrix(t) { trace("dcomp SetTransform: only matrix transforms are supported"); }
+        vst(o).transform = is_matrix(t).then(|| Own::add(t));
+        S_OK
+    }
+    unsafe extern "system" fn v_matrix(o: *mut Obj, m: *const Affine) -> Hr {
+        if m.is_null() { return E_INVALIDARG; }
+        let _dl = crate::d2d::D2dLock::new();
+        vst(o).transform = Some(Own(new_com(&MATRIX_VTBL, Matrix { m: Mutex::new(*m) })));
+        S_OK
+    }
+    unsafe extern "system" fn v_clip(o: *mut Obj, c: *mut Obj) -> Hr {
+        let _dl = crate::d2d::D2dLock::new();
+        vst(o).clip = is(c, &CLIP_VTBL).then(|| Own::add(c));
+        S_OK
+    }
+    unsafe extern "system" fn v_opacity(o: *mut Obj, v: f32) -> Hr { vst(o).opacity = Some(v); S_OK }
+    unsafe extern "system" fn v_visible(o: *mut Obj, v: i32) -> Hr { vst(o).gone = v == 0; S_OK }
+
+    /// IDCompositionMatrixTransform (3x2) and IDCompositionMatrixTransform3D (4x4, only its 2D part counts). The compositor
+    /// places external content (swap chains) with them.
+    struct Matrix { m: Mutex<Affine> }
+    const IDENTITY: Affine = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
+    unsafe fn is_matrix(t: *mut Obj) -> bool { is(t, &MATRIX_VTBL) || is(t, &MATRIX3_VTBL) }
+    unsafe extern "system" fn m_qi(o: *mut Obj, _: *const Guid, out: *mut *mut Obj) -> Hr { answer(o, out) }
+    unsafe extern "system" fn m_set(o: *mut Obj, m: *const Affine) -> Hr {
+        if m.is_null() { return E_INVALIDARG; }
+        *data::<Matrix>(o).m.lock().unwrap() = *m;
+        S_OK
+    }
+    unsafe extern "system" fn m_element(o: *mut Obj, row: i32, col: i32, v: f32) -> Hr {
+        if !(0..3).contains(&row) || !(0..2).contains(&col) { return E_INVALIDARG; }
+        data::<Matrix>(o).m.lock().unwrap()[(row * 2 + col) as usize] = v;
+        S_OK
+    }
+    unsafe extern "system" fn m3_set(o: *mut Obj, m: *const [f32; 16]) -> Hr {
+        if m.is_null() { return E_INVALIDARG; }
+        let m = &*m;
+        *data::<Matrix>(o).m.lock().unwrap() = [m[0], m[1], m[4], m[5], m[12], m[13]];
+        S_OK
+    }
+    unsafe extern "system" fn m3_element(o: *mut Obj, row: i32, col: i32, v: f32) -> Hr {
+        if !(0..4).contains(&row) || !(0..4).contains(&col) { return E_INVALIDARG; }
+        let row = match row { 0 | 1 => row, 3 => 2, _ => return S_OK };
+        if col > 1 { return S_OK; }
+        m_element(o, row, col, v)
+    }
+    static MATRIX_VTBL: Vtbl<6> = Vtbl([m_qi as *const (), c_addref::<Matrix> as *const (), c_release::<Matrix> as *const (),
+        m_set as *const (), ok as *const (), m_element as *const ()]);
+    static MATRIX3_VTBL: Vtbl<6> = Vtbl([m_qi as *const (), c_addref::<Matrix> as *const (), c_release::<Matrix> as *const (),
+        m3_set as *const (), ok as *const (), m3_element as *const ()]);
+    unsafe extern "system" fn create_matrix(_: *mut Obj, out: *mut *mut Obj) -> Hr { *out = new_com(&MATRIX_VTBL, Matrix { m: Mutex::new(IDENTITY) }); S_OK }
+    unsafe extern "system" fn create_matrix3(_: *mut Obj, out: *mut *mut Obj) -> Hr { *out = new_com(&MATRIX3_VTBL, Matrix { m: Mutex::new(IDENTITY) }); S_OK }
+
+    /// IDCompositionRectangleClip without the corner radii.
+    struct Clip { r: Mutex<[f32; 4]> }
+    unsafe extern "system" fn cl_qi(o: *mut Obj, _: *const Guid, out: *mut *mut Obj) -> Hr { answer(o, out) }
+    unsafe extern "system" fn cl_set<const I: usize>(o: *mut Obj, v: f32) -> Hr { data::<Clip>(o).r.lock().unwrap()[I] = v; S_OK }
+    static CLIP_VTBL: Vtbl<27> = {
+        let mut v = [ok as *const (); 27];
+        v[0] = cl_qi as *const ();
+        v[1] = c_addref::<Clip> as *const ();
+        v[2] = c_release::<Clip> as *const ();
+        v[4] = cl_set::<0> as *const ();
+        v[6] = cl_set::<1> as *const ();
+        v[8] = cl_set::<2> as *const ();
+        v[10] = cl_set::<3> as *const ();
+        Vtbl(v)
+    };
+    unsafe extern "system" fn create_rect_clip(_: *mut Obj, out: *mut *mut Obj) -> Hr {
+        *out = new_com(&CLIP_VTBL, Clip { r: Mutex::new([-FAR, -FAR, FAR, FAR]) });
         S_OK
     }
     unsafe extern "system" fn v_effect(o: *mut Obj, e: *mut Obj) -> Hr {
@@ -311,18 +410,24 @@ mod win {
     macro_rules! visual_stubs { ($v:ident; $($s:literal)*) => { $( $v[$s] = visual_partner::<$s> as *const (); )* } }
     static VISUAL_VTBL: Vtbl<80> = {
         let mut v = [ok as *const (); 80];
-        visual_stubs!(v; 33 34 35 36 37 38 39 40 41 42 43 44 45 46 47 48 49 50 51 52 53 54 55 56 57 58 59 60 61 62 63
+        visual_stubs!(v; 34 35 36 37 38 39 40 41 42 43 44 45 46 47 48 49 50 51 52 53 54 55 56 57 58 59 60 61 62 63
                          64 65 66 67 68 69 70 71 72 73 74 75 76 77 78 79);
         v[0] = v_qi as *const ();
         v[1] = c_addref::<Visual> as *const ();
         v[2] = c_release::<Visual> as *const ();
         v[4] = v_x as *const ();
         v[6] = v_y as *const ();
+        v[7] = v_transform as *const ();
+        v[8] = v_matrix as *const ();
         v[10] = v_effect as *const ();
+        v[13] = v_clip as *const ();
         v[15] = v_content as *const ();
         v[16] = v_add as *const ();
         v[17] = v_remove as *const ();
         v[18] = v_remove_all as *const ();
+        v[30] = v_opacity as *const ();
+        v[31] = v_transform as *const ();
+        v[33] = v_visible as *const ();
         Vtbl(v)
     };
     unsafe extern "system" fn create_visual(_: *mut Obj, out: *mut *mut Obj) -> Hr {
@@ -412,18 +517,41 @@ mod win {
         S_OK
     }
 
-    unsafe fn collect(v: *mut Obj, ox: f32, oy: f32, out: &mut Vec<(Own, i32, i32)>, depth: u32) {
+    /// One surface of a window: where it goes, what may be seen of it and how strongly.
+    struct Layer { s: Own, m: Affine, clip: Rect, opacity: f32 }
+    impl Layer {
+        fn at(&self) -> Option<(i32, i32)> { translation(&self.m) }
+    }
+    unsafe fn layers(root: *mut Obj) -> Vec<Layer> {
+        let mut l = Vec::new();
+        collect(root, IDENTITY, [-FAR, -FAR, FAR, FAR], 1.0, &mut l, 0);
+        l
+    }
+    unsafe fn collect(v: *mut Obj, parent: Affine, parent_clip: Rect, parent_opacity: f32, out: &mut Vec<Layer>, depth: u32) {
         if depth > 64 { return; }
-        let (x, y, content, children, portal) = {
+        let (m, clip, opacity, content, children, portal) = {
             let s = vst(v);
-            if hidden(&s.effect) { return; }
-            (ox + s.x, oy + s.y, s.content.clone(), s.children.clone(), s.portal)
+            if hidden(&s.effect) || s.gone { return; }
+            let mut m = [1.0, 0.0, 0.0, 1.0, s.x, s.y];
+            if let Some(t) = &s.transform {
+                m = mul(&data::<Matrix>(t.0).m.lock().unwrap(), &m);
+            }
+            let m = mul(&m, &parent);
+            let clip = match &s.clip {
+                Some(c) => match crate::geom::intersect(parent_clip, bounds(&m, *data::<Clip>(c.0).r.lock().unwrap())) { Some(r) => r, None => return },
+                None => parent_clip,
+            };
+            (m, clip, parent_opacity * s.opacity.unwrap_or(1.0), s.content.clone(), s.children.clone(), s.portal)
         };
-        if let Some(c) = content { out.push((c, x.round() as i32, y.round() as i32)); }
-        if let Some(h) = portal {
-            for r in portal_roots(h) { collect(r.0, x, y, out, depth + 1); }
+        if opacity <= 0.0 { return; }
+        if let Some(s) = content {
+            let m = match &data::<Surface>(s.0).external { Some(own) => mul(&own.lock().unwrap(), &m), None => m };
+            out.push(Layer { s, m, clip, opacity });
         }
-        for c in children { collect(c.0, x, y, out, depth + 1); }
+        if let Some(h) = portal {
+            for r in portal_roots(h) { collect(r.0, m, clip, opacity, out, depth + 1); }
+        }
+        for c in children { collect(c.0, m, clip, opacity, out, depth + 1); }
     }
 
     unsafe fn swapchain(t: &Target, sw: &mut Swap, d3d: *mut Obj, w: u32, h: u32, fmt: u32) -> Option<*mut Obj> {
@@ -462,27 +590,31 @@ mod win {
         if GetClientRect(t.hwnd as *mut c_void, &mut rc) == 0 { return None; }
         let (w, h) = ((rc[2] - rc[0]).max(0) as u32, (rc[3] - rc[1]).max(0) as u32);
         if w == 0 || h == 0 { return None; }
-        let mut list = Vec::new();
-        collect(root.0, 0.0, 0.0, &mut list, 0);
+        let list = layers(root.0);
         if FRAMES.load(Ordering::Relaxed) < 12 {
-            let items: Vec<String> = list.iter().map(|(s, x, y)| { let t = data::<Surface>(s.0).tex.lock().unwrap(); format!("{}x{}@{x},{y}", t.w, t.h) }).collect();
+            let items: Vec<String> = list.iter().map(|l| { let t = data::<Surface>(l.s.0).tex.lock().unwrap(); format!("{}x{}@{:?} clip {:?} opacity {}", t.w, t.h, l.m, l.clip, l.opacity) }).collect();
             let (mut c, mut n) = ([0u16; 64], [0u16; 64]);
             let cl = GetClassNameW(t.hwnd as *mut c_void, c.as_mut_ptr(), 64).max(0) as usize;
             let root_w = GetAncestor(t.hwnd as *mut c_void, 2);
             let tl = InternalGetWindowText(root_w, n.as_mut_ptr(), 64).max(0) as usize;
             trace(&format!("dcomp render hwnd={:#x} [{}|root {root_w:?} {} visible {}] {w}x{h}: {}", t.hwnd, String::from_utf16_lossy(&c[..cl]), String::from_utf16_lossy(&n[..tl]), IsWindowVisible(root_w), items.join(" ")));
         }
-        let Some((first, _, _)) = list.first() else { return None };
-        let d3d = data::<Surface>(first.0).d3d.clone();
-        let fmt = data::<Surface>(first.0).fmt;
+        // The compositor's own surfaces decide the window's format, not the content of a swap chain.
+        let Some(first) = list.iter().find(|l| data::<Surface>(l.s.0).external.is_none()).or(list.first()) else { return None };
+        let d3d = data::<Surface>(first.s.0).d3d.clone();
+        let fmt = data::<Surface>(first.s.0).fmt;
         let mut sw = t.swap.lock().unwrap();
         let Some(sc) = swapchain(t, &mut sw, d3d.0, w, h, fmt) else { return None };
         let mut bb = std::ptr::null_mut();
         if slot::<unsafe extern "system" fn(*mut Obj, u32, *const Guid, *mut *mut Obj) -> Hr>(sc, 9)(sc, 0, &IID_TEXTURE2D, &mut bb) < 0 { return None; }
         let bb = Own(bb);
         let ctx = context(d3d.0);
-        let layers: Vec<(*mut Obj, f32, f32)> = list.iter().filter(|(s, _, _)| { let s = data::<Surface>(s.0); s.d3d.0 == d3d.0 && s.fmt == fmt })
-            .map(|(s, x, y)| (data::<Surface>(s.0).tex.lock().unwrap().tex.0, *x as f32, *y as f32)).collect();
+        let layers: Vec<crate::d2d::Layer> = list.iter().filter(|l| data::<Surface>(l.s.0).d3d.0 == d3d.0).map(|l| {
+            let s = data::<Surface>(l.s.0);
+            let m = match l.at() { Some((x, y)) => [1.0, 0.0, 0.0, 1.0, x as f32, y as f32], None => l.m };
+            let clip = (l.clip != [-FAR, -FAR, FAR, FAR]).then_some(l.clip);
+            crate::d2d::Layer { tex: s.tex.lock().unwrap().tex.0, fmt: s.fmt, opaque: s.opaque, m, clip, opacity: l.opacity }
+        }).collect();
         let bg = [if crate::uisettings::apps_dark() { 0x20 } else { 0xf3 } as f32 / 255.0; 3];
         if !crate::d2d::compose(d3d.0, bb.0, fmt, &layers, [bg[0], bg[1], bg[2], 1.0]) {
         let mut rtv = std::ptr::null_mut();
@@ -490,12 +622,13 @@ mod win {
             let rtv = Own(rtv);
             slot::<unsafe extern "system" fn(*mut Obj, *mut Obj, *const [f32; 4])>(ctx.0, 50)(ctx.0, rtv.0, &[0.0, 0.0, 0.0, 1.0]);
         }
-        for (s, x, y) in &list {
-            let s = data::<Surface>(s.0);
+        for l in &list {
+            let s = data::<Surface>(l.s.0);
+            let Some((x, y)) = l.at() else { continue };
             if s.d3d.0 != d3d.0 { continue; }
             if s.fmt != fmt { continue; }
             let tex = s.tex.lock().unwrap();
-            if let Some((dx, dy, bx)) = clip_copy(*x, *y, tex.w, tex.h, w, h) { copy(ctx.0, bb.0, dx, dy, tex.tex.0, bx); }
+            if let Some((dx, dy, bx)) = clip_copy(x, y, tex.w, tex.h, w, h) { copy(ctx.0, bb.0, dx, dy, tex.tex.0, bx); }
         }
         }
         if let Some(dir) = std::env::var_os("AMSHIM_DUMP") { dump(d3d.0, ctx.0, bb.0, w, h, fmt, &std::path::Path::new(&dir).join(format!("frame-{:x}.bmp", t.hwnd))); }
@@ -520,15 +653,29 @@ mod win {
 
     static FRAMES: AtomicUsize = AtomicUsize::new(0);
     static COMMIT_EVENTS: Mutex<Vec<usize>> = Mutex::new(Vec::new());
-    unsafe extern "system" fn commit(_: *mut Obj) -> Hr {
-        let _lock = crate::d2d::D2dLock::new();
-        let list = TARGETS.lock().unwrap();
-        if FRAMES.load(Ordering::Relaxed) < 20 { trace(&format!("dcomp Commit ({} hwnd targets)", list.len())); }
-        let frames: Vec<_> = list.iter().filter_map(|&t| render(data::<Target>(t as *mut Obj))).collect();
+    /// Composes and presents the windows; with `only`, just those that show this surface.
+    unsafe fn show_targets(list: &[usize], only: Option<*mut Obj>) {
+        let shows = |t: &Target| {
+            let Some(s) = only else { return true };
+            let Some(root) = t.root.lock().unwrap().clone() else { return false };
+            layers(root.0).iter().any(|l| l.s.0 == s)
+        };
+        let frames: Vec<_> = list.iter().map(|&t| data::<Target>(t as *mut Obj)).filter(|t| shows(t)).filter_map(|t| render(t)).collect();
         for (sc, ctx) in frames.iter().rev() {
             slot::<unsafe extern "system" fn(*mut Obj, u32, u32) -> Hr>(*sc, 8)(*sc, 0, 0);
             slot::<unsafe extern "system" fn(*mut Obj)>(ctx.0, 111)(ctx.0);
         }
+    }
+    unsafe fn show(only: Option<*mut Obj>) {
+        let _lock = crate::d2d::D2dLock::new();
+        let list = TARGETS.lock().unwrap();
+        show_targets(&list, only);
+    }
+    unsafe extern "system" fn commit(_: *mut Obj) -> Hr {
+        let _lock = crate::d2d::D2dLock::new();
+        let list = TARGETS.lock().unwrap();
+        if FRAMES.load(Ordering::Relaxed) < 20 { trace(&format!("dcomp Commit ({} hwnd targets)", list.len())); }
+        show_targets(&list, None);
         FRAMES.fetch_add(1, Ordering::Relaxed);
         crate::diag::HEARTBEAT.fetch_add(1, Ordering::Relaxed);
         for &e in COMMIT_EVENTS.lock().unwrap().iter() { SetEvent(e as *mut c_void); }
@@ -561,7 +708,145 @@ mod win {
         S_OK
     }
     unsafe extern "system" fn check_state(_: *mut Obj, valid: *mut i32) -> Hr { *valid = 1; S_OK }
-    unsafe extern "system" fn not_supported(_: *mut Obj) -> Hr { trace("dcomp CreateSurfaceFromHandle/Hwnd not supported"); E_NOTIMPL }
+    unsafe extern "system" fn not_supported(_: *mut Obj) -> Hr { trace("dcomp CreateSurfaceFromHwnd not supported"); E_NOTIMPL }
+
+    // Swap chains made with CreateSwapChainForComposition (a XAML SwapChainPanel, for example the app's blurred artwork
+    // background). dcompi.dll asks the swap chain for a private partner interface, takes a composition surface handle from it
+    // and gets the content back through CreateSurfaceFromHandle. Here the content is one of our surfaces. Every Present copies
+    // the new picture into it and composes the windows that show it again, because the compositor itself commits nothing then.
+    const IID_SWAP_PARTNER: Guid = g(0x7652c85a, 0x0df5, 0x4567, [0xbc, 0xdd, 0x81, 0x76, 0xa3, 0x32, 0xb9, 0x9b]);
+    const KEY_SWAP_GUARD: Guid = g(0x3f1d7c52, 0x6f0e, 0x4d0b, [0x9b, 0x6e, 0x52, 0x8c, 0x1d, 0x0a, 0x77, 0x41]);
+    struct CompSwap { chain: usize, handle: usize, surface: Own }
+    static COMP_SWAPS: Mutex<Vec<CompSwap>> = Mutex::new(Vec::new());
+    static SWAP_ORIG: std::sync::OnceLock<[usize; 5]> = std::sync::OnceLock::new();
+    type SwapQi = unsafe extern "system" fn(*mut Obj, *const Guid, *mut *mut Obj) -> Hr;
+    type SwapPresent = unsafe extern "system" fn(*mut Obj, u32, u32) -> Hr;
+    type SwapPresent1 = unsafe extern "system" fn(*mut Obj, u32, u32, *const c_void) -> Hr;
+
+    /// Private data of the swap chain: its release is the sign that the swap chain is gone.
+    /// `window`: the hidden window the chain was made for; it goes when the chain does.
+    struct SwapGuard { chain: usize, window: usize }
+    impl Drop for SwapGuard {
+        fn drop(&mut self) {
+            let gone = { let mut l = COMP_SWAPS.lock().unwrap(); l.iter().position(|e| e.chain == self.chain).map(|i| l.remove(i)) };
+            if let Some(e) = gone { unsafe { CloseHandle(e.handle as *mut c_void) }; trace(&format!("dcomp composition swap chain {:#x} gone", e.chain)); }
+            // Only its own thread can destroy a window, and the chain is still being taken apart here.
+            unsafe { PostMessageW(self.window as *mut c_void, 0x10, 0, 0) };
+        }
+    }
+    unsafe extern "system" fn sg_qi(o: *mut Obj, iid: *const Guid, out: *mut *mut Obj) -> Hr {
+        if *iid == IID_IUNKNOWN { return answer(o, out); }
+        miss("swap guard", iid, out)
+    }
+    static SWAP_GUARD_VTBL: Vtbl<3> = Vtbl([sg_qi as *const (), c_addref::<SwapGuard> as *const (), c_release::<SwapGuard> as *const ()]);
+
+    struct SwapPartner { handle: usize }
+    unsafe extern "system" fn sp_qi(o: *mut Obj, iid: *const Guid, out: *mut *mut Obj) -> Hr {
+        if *iid == IID_IUNKNOWN || *iid == IID_SWAP_PARTNER { return answer(o, out); }
+        miss("swap chain partner", iid, out)
+    }
+    unsafe extern "system" fn sp_unk<const S: usize>(_: *mut Obj) -> Hr { trace(&format!("dcomp SwapChainPartner slot {S} not implemented")); E_NOTIMPL }
+    unsafe extern "system" fn sp_handle(o: *mut Obj, out: *mut usize) -> Hr {
+        if out.is_null() { return E_INVALIDARG; }
+        *out = data::<SwapPartner>(o).handle;
+        S_OK
+    }
+    static SWAP_PARTNER_VTBL: Vtbl<24> = Vtbl([
+        sp_qi as *const (), c_addref::<SwapPartner> as *const (), c_release::<SwapPartner> as *const (),
+        sp_unk::<3> as *const (), sp_unk::<4> as *const (), sp_unk::<5> as *const (), sp_unk::<6> as *const (), sp_unk::<7> as *const (),
+        sp_unk::<8> as *const (), sp_unk::<9> as *const (), sp_unk::<10> as *const (), sp_handle as *const (), sp_unk::<12> as *const (),
+        sp_unk::<13> as *const (), sp_unk::<14> as *const (), sp_unk::<15> as *const (), sp_unk::<16> as *const (), sp_unk::<17> as *const (),
+        sp_unk::<18> as *const (), sp_unk::<19> as *const (), sp_unk::<20> as *const (), sp_unk::<21> as *const (), sp_unk::<22> as *const (),
+        sp_unk::<23> as *const (),
+    ]);
+
+    unsafe extern "system" fn sc_qi(o: *mut Obj, iid: *const Guid, out: *mut *mut Obj) -> Hr {
+        if !iid.is_null() && !out.is_null() && *iid == IID_SWAP_PARTNER {
+            if let Some(handle) = COMP_SWAPS.lock().unwrap().iter().find(|e| e.chain == o as usize).map(|e| e.handle) {
+                *out = new_com(&SWAP_PARTNER_VTBL, SwapPartner { handle });
+                return S_OK;
+            }
+        }
+        std::mem::transmute::<usize, SwapQi>(SWAP_ORIG.get().unwrap()[0])(o, iid, out)
+    }
+    /// Takes over the picture that is about to be presented. None: not one of the composition swap chains.
+    unsafe fn take_frame(chain: *mut Obj) -> Option<Own> {
+        let surface = comp_surface(chain)?;
+        let _dl = crate::d2d::D2dLock::new();
+        let mut bb = std::ptr::null_mut();
+        if slot::<unsafe extern "system" fn(*mut Obj, u32, *const Guid, *mut *mut Obj) -> Hr>(chain, 9)(chain, 0, &IID_TEXTURE2D, &mut bb) < 0 { return None; }
+        let bb = Own(bb);
+        let mut d = [0u32; 11];
+        slot::<unsafe extern "system" fn(*mut Obj, *mut [u32; 11])>(bb.0, 10)(bb.0, &mut d);
+        if s_resize(surface.0, d[0], d[1]) < 0 { return None; }
+        let s = data::<Surface>(surface.0);
+        let ctx = context(s.d3d.0);
+        copy(ctx.0, s.tex.lock().unwrap().tex.0, 0, 0, bb.0, [0, 0, d[0], d[1]]);
+        Some(surface)
+    }
+    unsafe extern "system" fn sc_present(o: *mut Obj, sync: u32, flags: u32) -> Hr {
+        let s = if flags & 1 == 0 { take_frame(o) } else { None };
+        let hr = std::mem::transmute::<usize, SwapPresent>(SWAP_ORIG.get().unwrap()[1])(o, sync, flags);
+        if let Some(s) = s { show(Some(s.0)); }
+        hr
+    }
+    unsafe extern "system" fn sc_present1(o: *mut Obj, sync: u32, flags: u32, params: *const c_void) -> Hr {
+        let s = if flags & 1 == 0 { take_frame(o) } else { None };
+        let hr = std::mem::transmute::<usize, SwapPresent1>(SWAP_ORIG.get().unwrap()[2])(o, sync, flags, params);
+        if let Some(s) = s { show(Some(s.0)); }
+        hr
+    }
+
+    unsafe fn comp_surface(chain: *mut Obj) -> Option<Own> { COMP_SWAPS.lock().unwrap().iter().find(|e| e.chain == chain as usize).map(|e| e.surface.clone()) }
+    unsafe extern "system" fn sc_set_matrix(o: *mut Obj, m: *const Affine) -> Hr {
+        if let (Some(s), false) = (comp_surface(o), m.is_null()) {
+            *data::<Surface>(s.0).external.as_ref().unwrap().lock().unwrap() = *m;
+            return S_OK;
+        }
+        std::mem::transmute::<usize, unsafe extern "system" fn(*mut Obj, *const Affine) -> Hr>(SWAP_ORIG.get().unwrap()[3])(o, m)
+    }
+    unsafe extern "system" fn sc_get_matrix(o: *mut Obj, m: *mut Affine) -> Hr {
+        if let (Some(s), false) = (comp_surface(o), m.is_null()) {
+            *m = *data::<Surface>(s.0).external.as_ref().unwrap().lock().unwrap();
+            return S_OK;
+        }
+        std::mem::transmute::<usize, unsafe extern "system" fn(*mut Obj, *mut Affine) -> Hr>(SWAP_ORIG.get().unwrap()[4])(o, m)
+    }
+
+    /// Called for every new composition swap chain.
+    pub unsafe fn register_swapchain(chain: *mut Obj, window: *mut c_void) {
+        let guard = new_com(&SWAP_GUARD_VTBL, SwapGuard { chain: chain as usize, window: window as usize });
+        let hr = slot::<unsafe extern "system" fn(*mut Obj, *const Guid, *mut Obj) -> Hr>(chain, 4)(chain, &KEY_SWAP_GUARD, guard);
+        if hr < 0 { trace(&format!("dcomp composition swap chain {chain:?} keeps no guard {hr:#x}")); std::mem::forget(Own(guard)); return; }
+        release(guard);
+        let mut dev = std::ptr::null_mut();
+        if slot::<SwapQi>(chain, 7)(chain, &IID_D3D11_DEVICE, &mut dev) < 0 || dev.is_null() { trace("dcomp composition swap chain without a D3D11 device"); return; }
+        let dev = Own(dev);
+        let mut d = [0u32; 12];
+        if slot::<unsafe extern "system" fn(*mut Obj, *mut [u32; 12]) -> Hr>(chain, 18)(chain, &mut d) < 0 { return; }
+        let Ok(tex) = texture(dev.0, d[0], d[1], d[2]) else { return };
+        let surface = Own(new_com(&SURFACE_VTBL, Surface { d3d: dev, fmt: d[2], tex: Mutex::new(Tex { tex, w: d[0], h: d[1] }), opaque: d[10] == 3, external: Some(Mutex::new(IDENTITY)) }));
+        let handle = CreateEventW(std::ptr::null_mut(), 1, 0, std::ptr::null());
+        if handle.is_null() { return; }
+        SWAP_ORIG.get_or_init(|| {
+            let o = [*(*chain).vtbl as usize, *(*chain).vtbl.add(8) as usize, *(*chain).vtbl.add(22) as usize,
+                     *(*chain).vtbl.add(34) as usize, *(*chain).vtbl.add(35) as usize];
+            patch_vtbl(chain, 0, sc_qi as *const ());
+            patch_vtbl(chain, 8, sc_present as *const ());
+            patch_vtbl(chain, 22, sc_present1 as *const ());
+            patch_vtbl(chain, 34, sc_set_matrix as *const ());
+            patch_vtbl(chain, 35, sc_get_matrix as *const ());
+            o
+        });
+        COMP_SWAPS.lock().unwrap().push(CompSwap { chain: chain as usize, handle: handle as usize, surface });
+        trace(&format!("dcomp composition swap chain {chain:?} {}x{} fmt {} alpha {} scaling {} handle {handle:?}", d[0], d[1], d[2], d[10], d[8]));
+    }
+    unsafe extern "system" fn surface_from_handle(_: *mut Obj, h: *mut c_void, out: *mut *mut Obj) -> Hr {
+        if out.is_null() { return E_INVALIDARG; }
+        let s = COMP_SWAPS.lock().unwrap().iter().find(|e| same_object(e.handle, h as usize)).map(|e| e.surface.clone());
+        trace(&format!("dcomp CreateSurfaceFromHandle {h:?} -> {}", if s.is_some() { "swap chain content" } else { "unknown handle" }));
+        match s { Some(s) => answer(s.0, out), None => { *out = std::ptr::null_mut(); E_INVALIDARG } }
+    }
 
     #[repr(C)]
     struct Device { vt: [*const *const (); 4], refs: AtomicU32, d3d: Option<Own> }
@@ -605,7 +890,10 @@ mod win {
         v[7] = d_surface_factory as *const ();
         v[8] = d_surface::<K> as *const ();
         v[9] = d_surface::<K> as *const ();
+        v[14] = create_matrix as *const ();
+        v[19] = create_matrix3 as *const ();
         v[21] = create_effect_group as *const ();
+        v[22] = create_rect_clip as *const ();
         v
     }
     static DEVICE1_VTBL: Vtbl<27> = {
@@ -620,9 +908,12 @@ mod win {
         v[7] = create_visual as *const ();
         v[8] = d_surface::<0> as *const ();
         v[9] = d_surface::<0> as *const ();
-        v[10] = not_supported as *const ();
+        v[10] = surface_from_handle as *const ();
         v[11] = not_supported as *const ();
+        v[16] = create_matrix as *const ();
+        v[21] = create_matrix3 as *const ();
         v[23] = create_effect_group as *const ();
+        v[24] = create_rect_clip as *const ();
         v[26] = check_state as *const ();
         Vtbl(v)
     };
@@ -643,7 +934,7 @@ mod win {
     static DESKTOP_VTBL: Vtbl<48> = {
         let mut v = device2_common::<48, 1>();
         v[24] = create_target_hwnd as *const ();
-        v[25] = not_supported as *const ();
+        v[25] = surface_from_handle as *const ();
         v[26] = not_supported as *const ();
         partner_stubs!(v; 27 28 30 31 32 33 34 35 36 37 38 39 40 41 42 43 44 47);
         v[29] = d_open_shared as *const ();
@@ -715,6 +1006,18 @@ mod tests {
         assert_eq!(insert_index(&c, true, Some(20)), 2);
         assert_eq!(insert_index(&c, false, Some(20)), 1);
         assert_eq!(insert_index(&c, false, Some(99)), 0);
+    }
+
+    #[test]
+    fn matrices() {
+        let (scale, shift) = ([2.0, 0.0, 0.0, 3.0, 0.0, 0.0], [1.0, 0.0, 0.0, 1.0, 10.0, 20.0]);
+        assert_eq!(mul(&scale, &shift), [2.0, 0.0, 0.0, 3.0, 10.0, 20.0]);
+        assert_eq!(mul(&shift, &scale), [2.0, 0.0, 0.0, 3.0, 20.0, 60.0]);
+        assert_eq!(bounds(&mul(&scale, &shift), [0.0, 0.0, 5.0, 5.0]), [10.0, 20.0, 20.0, 35.0]);
+        assert_eq!(bounds(&[0.0, 1.0, -1.0, 0.0, 0.0, 0.0], [0.0, 0.0, 4.0, 2.0]), [-2.0, 0.0, 0.0, 4.0]);
+        assert_eq!(translation(&shift), Some((10, 20)));
+        assert_eq!(translation(&[1.0, 0.0, 0.0, 1.0, -0.6, 0.4]), Some((-1, 0)));
+        assert_eq!(translation(&scale), None);
     }
 
     #[test]

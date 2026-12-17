@@ -29,10 +29,13 @@ extern "system" {
     fn GetClassNameW(h: *mut c_void, b: *mut u16, n: i32) -> i32;
     fn GetWindowRect(h: *mut c_void, r: *mut [i32; 4]) -> i32;
     fn IsWindow(h: *mut c_void) -> i32;
+    fn GetCursorPos(p: *mut [i32; 2]) -> i32;
+    fn WindowFromPoint(p: u64) -> usize;
 }
 #[link(name = "kernel32")]
 extern "system" {
     fn GetModuleHandleW(n: *const u16) -> *mut c_void;
+    fn GetProcAddress(m: *mut c_void, name: *const u8) -> *mut c_void;
 }
 #[link(name = "kernel32")]
 extern "system" { fn GetCurrentThreadId() -> u32; fn QueryPerformanceCounter(c: *mut u64) -> i32; fn SetLastError(e: u32); }
@@ -46,6 +49,7 @@ static HOOKED: Mutex<Vec<u32>> = Mutex::new(Vec::new());
 static DELEGATES: Mutex<Vec<(usize, u32, usize, usize)>> = Mutex::new(Vec::new());
 static PENDING: Mutex<Vec<(u32, Msg, usize, usize, PointerInfo)>> = Mutex::new(Vec::new());
 const WM_DELIVER: u32 = 0x8000 + 0x3a1;
+const WM_CURSOR: u32 = 0x8000 + 0x3a5;
 
 unsafe fn ensure_hook(tid: u32) {
     let mut h = HOOKED.lock().unwrap();
@@ -121,10 +125,45 @@ fn delegate_of(hwnd: usize) -> Option<(usize, u32, usize, usize)> {
     DELEGATES.lock().unwrap().iter().find(|d| d.0 == mit).map(|d| (site, d.1, d.2, d.3))
 }
 
+/// The pointer shape the input thread asked for last, until the thread that owns the window has applied it.
+static CURSOR: Mutex<Option<usize>> = Mutex::new(None);
+unsafe fn real_set_cursor(h: usize) -> usize {
+    static REAL: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    let f = *REAL.get_or_init(|| { let n: Vec<u16> = "user32.dll\0".encode_utf16().collect(); GetProcAddress(GetModuleHandleW(n.as_ptr()), b"SetCursor\0".as_ptr()) as usize });
+    std::mem::transmute::<usize, unsafe extern "system" fn(usize) -> usize>(f)(h)
+}
+/// WinUI sets the pointer shape on the thread of its input window, not on that of the window the user sees. Windows shares
+/// the shape between the two, Wine listens only to the thread that owns the window under the pointer. Without this the
+/// shape of the window's edge (a resize arrow) stays over the whole page, and hands and text cursors never show.
+#[export_name = "SetCursor"]
+pub unsafe extern "system" fn set_cursor(h: usize) -> usize {
+    let prev = real_set_cursor(h);
+    let me = GetCurrentThreadId();
+    let thread_of = |w: usize| GetWindowThreadProcessId(w as *mut c_void, std::ptr::null_mut());
+    let sinks = SINKS.lock().unwrap().clone();
+    let owner = sinks.iter().rev().filter(|e| e.2 != 0 && thread_of(e.1) == me).map(|e| thread_of(e.2)).find(|t| *t != 0).unwrap_or(0);
+    if owner != 0 && owner != me {
+        ensure_hook(owner);
+        *CURSOR.lock().unwrap() = Some(h);
+        PostThreadMessageW(owner, WM_CURSOR, 0, 0);
+    }
+    prev
+}
+unsafe fn apply_cursor() {
+    let Some(h) = CURSOR.lock().unwrap().take() else { return };
+    let mut p = [0i32; 2];
+    GetCursorPos(&mut p);
+    let under = WindowFromPoint(p[0] as u32 as u64 | (p[1] as u32 as u64) << 32);
+    // Over an edge or a title bar the window itself has the say.
+    if under != 0 && delegate_of(under).is_some() { real_set_cursor(h); }
+}
+
 unsafe extern "system" fn hook(code: i32, w: usize, l: isize) -> isize {
     if code == 0 && w == 1 {
         let m = &mut *(l as *mut Msg);
         if m.hwnd == 0 && m.message == crate::dragdrop::WM_DRAG { crate::dragdrop::pump(); m.message = 0; }
+        if m.hwnd == 0 && m.message == WM_CURSOR { apply_cursor(); m.message = 0; }
+        if crate::folders::drop_click(m.message) { m.message = 0; }
         if m.hwnd == 0 && m.message == WM_DELIVER {
             let tid = GetCurrentThreadId();
             let mine: Vec<_> = { let mut p = PENDING.lock().unwrap(); let (a, b) = p.drain(..).partition(|e| e.0 == tid); *p = b; a };

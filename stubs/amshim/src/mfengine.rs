@@ -31,6 +31,7 @@ pub unsafe extern "system" fn co_create_instance(clsid: *const Guid, outer: *mut
             patch_vtbl(*out, 3, create_instance as *const ());
         }
     }
+    if hr >= 0 && !clsid.is_null() && *clsid == crate::audio::CLSID_DEVICE_ENUMERATOR && !(*out).is_null() { crate::audio::watch(*out); }
     hr
 }
 

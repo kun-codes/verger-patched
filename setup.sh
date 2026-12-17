@@ -73,7 +73,7 @@ install_deps() {
   case " ${ID:-} ${ID_LIKE:-} " in
     *" arch "*)
       say "Packages (pacman)"
-      sudo pacman -S --needed rustup mingw-w64-gcc python-fonttools python-gobject unzip 7zip cabextract curl xz git \
+      sudo pacman -S --needed rustup gcc mingw-w64-gcc zenity python-fonttools python-gobject unzip 7zip cabextract curl xz git \
         libpulse ffmpeg flac noto-fonts noto-fonts-cjk \
         freetype2 fontconfig gnutls vulkan-icd-loader wayland libxkbcommon alsa-lib mesa libunwind
       ;;
@@ -81,7 +81,7 @@ install_deps() {
       say "Packages (apt)"
       sudo apt-get update
       sudo apt-get install -y --no-install-recommends $(apt_pick \
-        gcc-mingw-w64-x86-64 binutils-mingw-w64-x86-64 mingw-w64-x86-64-dev mingw-w64-tools \
+        gcc libc6-dev zenity gcc-mingw-w64-x86-64 binutils-mingw-w64-x86-64 mingw-w64-x86-64-dev mingw-w64-tools \
         python3-fonttools python3-gi unzip p7zip-full cabextract curl xz-utils git ca-certificates \
         pulseaudio-utils ffmpeg flac fonts-noto-core fonts-noto-cjk \
         libfreetype6 libfontconfig1 'libgnutls30t64|libgnutls30' libvulkan1 libwayland-client0 \
@@ -138,7 +138,7 @@ if [ -n "$BUNDLE" ] && [ "$(appver)" != "$(unzip -p "$BUNDLE" AppxMetadata/AppxB
 fi
 v=$(appver)
 echo "version $v"
-[ "$v" = "$APP_VERSION" ] || warn "this project targets $APP_VERSION; with $v the in-memory patches are skipped and things may break"
+[ "$v" = "$APP_VERSION" ] || { [ "$v" = 1.1792.39942.0 ] && echo "app $v: tested with this fork, see README.md"; } || warn "this project targets $APP_VERSION; with $v the in-memory patches are skipped and things may break"
 
 say "d3dcompiler_47.dll"
 if [ ! -f "$R/d3dcompiler_47.dll" ]; then
@@ -205,5 +205,6 @@ pactl info >/dev/null 2>&1 && echo "sound: ok" || warn "no PipeWire/PulseAudio s
 fc-list : family 2>/dev/null | grep -i "noto sans cjk" >/dev/null && echo "CJK fonts: ok" || warn "Noto CJK fonts missing: Asian titles will show as boxes"
 
 say "Done"
-echo "start:  ./apple-music.sh"
-echo "quit:   ./env.sh wineserver -k"
+echo "next:   linux/install.sh --scale 150    (the scale of your monitor; sharp picture, repairs for Wine, launcher)"
+echo "start:  linux/start.sh, or from the app menu"
+echo "quit:   linux/start.sh --quit"

@@ -2,11 +2,12 @@
 
 <img src="docs/logo.png" width="96" alt="">
 
-# Verger
+# Verger, patched
 
-Apple Music for Windows, running on Linux through Wine.
+Apple Music on Linux with lossless and Hi-Res audio, up to 24-bit/192 kHz.
+The Windows app runs in Wine. This is a fork of [Verger](https://github.com/AnnoyedDev/verger) with fixes.
 
-**English** | [Français](README.fr.md) | [日本語](README.ja.md)
+**English** | The original project's pages, without the changes of this fork: [Français](README.fr.md) | [日本語](README.ja.md)
 
 [![License: PolyForm Noncommercial 1.0.0](https://img.shields.io/badge/license-PolyForm%20Noncommercial%201.0.0-1689C6)](LICENSE)
 
@@ -14,25 +15,57 @@ Apple Music for Windows, running on Linux through Wine.
 
 > Unofficial and not affiliated with Apple or Microsoft. This repository contains no Apple or Microsoft code: you bring your own copy of the app, and the setup script downloads the rest from official sources.
 
+## What this fork fixes
+
+- **Freezes:** closing the app could leave a hanging copy, and then it did not open again. It could also freeze while minimised or covered, or stop taking mouse clicks after much use of the mini player.
+- **Music that stops:** every song left an open sound stream behind. That could stop playback until a restart, and after about 150 songs it silenced the whole computer.
+- **Crashes:** when the moving cover background or the mini player's background should appear, and two inside Wine: one during track changes, and one that could strike any program thread at random.
+- **No way back after a crash:** Wine kept the dead audio process, so a new start showed only a spinner or an error. Now the app opens and plays again.
+- **Blurry picture:** the app now runs on Wine's Wayland driver and is sharp at fractional scaling, also on Ubuntu 24.04.
+- **Broken downloads:** a lost connection no longer lowers the quality of the song; the download goes on where it stopped.
+- **Leftovers on the screen:** the white line around the window, edges of scrolled lists over the title, a line where the side menu was.
+- **Mini player and full-screen player:** cover, lyrics and buttons are drawn.
+- **Growing use of threads and files,** worst with the mini player open.
+
+New: a [quality display](#quality-display) in the top bar, which also tells you when a song is not lossless.
+
+Causes and repairs, one by one: [CHANGES.md](CHANGES.md). Most of the work is Verger's: the port itself, sign-in, playback, the library and the rest come from [AnnoyedDev](https://github.com/AnnoyedDev/verger).
+
 ## Status
 
-Working: sign-in, library, private playlists, search, radio, playback (HTTP and HLS) including lossless ALAC, lyrics, queue, right-click menus, double-click to play, artist and album links, carousel arrows, drag and drop to playlists and the queue, seeking, smooth scrolling, the mini player, media keys and the desktop media controls (MPRIS, needs python-gobject), volume, settings, window resizing, mouse wheel, non-Latin titles.
+Tested on one computer: Ubuntu 24.04, GNOME 46 on Wayland, 150 % scaling, NVIDIA RTX 5090, a Topping DX5 II, app version 1.1792.39942.0. Reports from other systems are welcome.
 
-Not yet: animated covers, the mini player's button back to the main window (click the main window in the taskbar instead), dragging along the progress bar from the track (click it or grab the handle: a fast drag can crash the audio agent, then restart the app).
+Verger lists as working, and this fork does not change: sign-in, library, private playlists, search, radio, lyrics, queue, right-click menus, drag and drop, seeking, media keys and the desktop media controls (MPRIS, needs python-gobject), volume, settings and non-Latin titles. Not every one of them was tried again here.
+
+Known gaps:
+
+- The audio is not bit-perfect. The app sends everything at one fixed rate, see [Sound quality](#sound-quality).
+- A small box appears after some symbols, such as the © in Settings. Names with emoji can show it too.
+- The moving cover background is a blurred, rotating cover without the wave of the original.
+- After you close the mini player, the main window stays minimised until you click it in the dock.
+- With nothing loaded, "Play" in the desktop's media controls shows "Playing" although nothing plays.
+- From Verger's list and not looked at here: animated covers are missing, and dragging quickly along the progress bar can crash the audio process.
+- Menus and the window buttons have a dark box around them where Windows draws a soft shadow.
+- The mouse wheel over "Recently Played" moves that row sideways instead of the page.
+- When the app changes between two lossless rates in the middle of a song, the song can stop early. Seen once, after a broken download; such downloads now go on from the same byte, so this should be rare.
+- Memory use grows while you listen: about 4 MB per song and 3 MB each time the mini player is opened. Closing the app frees it.
+- The crash inside Wine during a track change was seen once. The patch removes the failure that ended the app, but what sets it off is not known.
+- The audio process crashed once after two quick presses of "Previous", and the cause is not known. It did not happen again in 45 rounds of quick double presses. If it does, the app says "Something went wrong", perhaps behind its own window: open the app again from the menu, and the old copy is replaced.
+- A jump within a song was once followed by 23 seconds of silence, until the download request ran into its time limit. Once, after a restart that followed a crash, the first songs were skipped without sound. Neither cause is known.
 
 ## Install
 
 ### 1. Get the app
 
-You need the Microsoft Store package of Apple Music, version **1.1792.39941.0** (product ID `9PFHDD62MXS1`). On Windows, the Store downloads it for you; from Linux, a site such as store.rg-adguard.net lists the direct links to Microsoft's servers for that product ID. Take the file named like `AppleInc.AppleMusicWin_1.1792.39941.0_neutral_~_nzyj5cx40ttqa.msixbundle`.
+You need the Microsoft Store package of Apple Music, version **1.1792.39941.0** or **1.1792.39942.0** (product ID `9PFHDD62MXS1`). On Windows, the Store downloads it for you; from Linux, a site such as store.rg-adguard.net lists the direct links to Microsoft's servers for that product ID. Take the file named like `AppleInc.AppleMusicWin_1.1792.39941.0_neutral_~_nzyj5cx40ttqa.msixbundle`.
 
-Other versions start, but the in-memory patches are skipped for them, so expect the mouse wheel and closing during playback to break.
+This fork was tested with 39942. Verger targets 39941 and checks the bytes before each in-memory patch; the mouse wheel and closing during playback worked here. Any other version may break both.
 
 ### 2. Run the setup
 
 ```sh
-git clone https://github.com/AnnoyedDev/verger
-cd verger
+git clone https://github.com/naholav/verger-patched
+cd verger-patched
 ./setup.sh ~/Downloads/AppleInc.AppleMusicWin_1.1792.39941.0_neutral_~_nzyj5cx40ttqa.msixbundle
 ```
 
@@ -63,24 +96,67 @@ hardware.graphics.enable = true;
 fonts.packages = with pkgs; [ noto-fonts noto-fonts-cjk-sans ];
 ```
 
-**Other distributions**: install the equivalents of `rustup`, the MinGW-w64 cross compiler for x86_64 (gcc, binutils, winpthreads), Python 3 with fontTools, `unzip`, `7z`, `cabextract`, `curl`, `xz`, `pactl`, Noto fonts, and Wine's runtime libraries (freetype, fontconfig, gnutls, Vulkan loader, Wayland, xkbcommon, PulseAudio, ALSA, Mesa). Then run `./setup.sh --no-deps <msixbundle>`.
+**Other distributions**: install the equivalents of `rustup`, the MinGW-w64 cross compiler for x86_64 (gcc, binutils, winpthreads), Python 3 with fontTools, `unzip`, `7z`, `cabextract`, `curl`, `xz`, `pactl`, `zenity` or `kdialog` (for the question when an old copy hangs), Noto fonts, and Wine's runtime libraries (freetype, fontconfig, gnutls, Vulkan loader, Wayland, xkbcommon, PulseAudio, ALSA, Mesa). Then run `./setup.sh --no-deps <msixbundle>`.
+
+### 3. Set up the desktop part
+
+```sh
+linux/install.sh --scale 150     # the scale of your monitor in the desktop settings; leave it out for 100 %, or to keep the scale set before
+```
+
+This step turns on Wine's Wayland driver, sets the scale and the window frame, patches two of Wine's files inside this folder (`ntdll.dll` and `rpcrt4.dll`) and adds "Apple Music (Verger)" to your app menu. It needs a C compiler (`gcc`) on systems with libwayland older than 1.23. Run it again after `setup.sh` has fetched a new Wine or after you change the scale. `linux/install.sh --undo` takes it back. It was tested on Ubuntu only.
 
 ## Usage
 
+Start it from the app menu, or:
+
 ```sh
-./apple-music.sh            # start
-./env.sh wineserver -k      # quit, or recover after a freeze
+linux/start.sh              # start, or recover a copy that hangs
+linux/start.sh --quit       # stop everything
 ```
 
-Logs go to `logs/` and include account traces: read them before sharing. `./record-audio.sh` saves what the app plays as FLAC in `recordings/`, to check the quality in a spectrum analyzer such as Spek.
+`./apple-music.sh` starts the app directly: without the check for an old copy and without two settings of `linux/start.sh`, so it can freeze while minimised (NVIDIA) and be blurry (libwayland older than 1.23).
 
-To uninstall, delete the folder. Everything, including your Apple session, lives inside it.
+## Sound quality
+
+1. **In the app:** Settings > Playback > Lossless audio on, Streaming "Hi-Res Lossless (ALAC up to 24-bit/192 kHz)".
+2. **Connection:** the app fetches a lossy version when the connection is slow at that moment. One song from a lossless album played as a lossy stereo mix of its Dolby version here; an hour later the same song played lossless (24-bit/88.2 kHz). The quality display below shows which one you get. Dolby Atmos made no difference in this test: the song played lossless with "Automatic", "Always On" and "Off".
+3. **PipeWire:** by default it runs at 48 kHz, and Hi-Res songs are reduced to that. For a DAC that takes 192 kHz, write this to `~/.config/pipewire/pipewire.conf.d/10-hifi-rates.conf`:
+
+   ```
+   context.properties = {
+       default.clock.rate          = 192000
+       default.clock.allowed-rates = [ 192000 ]
+   }
+   ```
+
+   Then run `systemctl --user restart pipewire pipewire-pulse wireplumber`. All programs then play at 192 kHz. Delete the file to go back.
+
+Measured here:
+
+| What | Result |
+| --- | --- |
+| Hi-Res song ("Hotel California") | the app fetched 24-bit/192 kHz ALAC; its spectrum has no cut at 22 or 24 kHz |
+| 44.1 kHz song sent at 192 kHz | unwanted images at about -107 dB or lower |
+| From the app's output to the DAC, nothing else playing | identical, sample by sample |
+
+### Quality display
+
+While music plays, the top bar shows what the app is decoding: `ALAC 24/88.2` for a lossless stream, `AAC 256` with a warning sign for a lossy one. After 10 seconds of lossy playback you get one notification; the next one comes only after something lossless has played. It needs GNOME with the AppIndicator extension (Ubuntu has it) and the Python GObject module that `setup.sh` installs. On KDE, which was not tried, expect the symbol with the format in its tooltip. To switch it off, set `VERGER_QUALITY=0` in the environment.
+
+The first 4 to 5 seconds of the first song after a start are AAC, then the app changes to lossless. After a change of song the display can show the old format for up to 3 seconds. Radio is always AAC; it shows no warning.
+
+Logs go to `logs/` and include account traces: read them before sharing. They grow by about 20 MB per hour of playing; only the last two starts are kept. `./record-audio.sh` saves what the app plays as FLAC in `recordings/`, to check the quality in a spectrum analyzer such as Spek.
+
+To uninstall, run `linux/install.sh --undo` (it removes the launcher), then delete the folder. Everything else, including your Apple session, lives inside it. If you changed PipeWire, delete that file too.
 
 ## Troubleshooting
 
 | Symptom | Fix |
 | --- | --- |
-| The window stays frozen | `./env.sh wineserver -k`, then start again |
+| The window stays frozen | start it again and choose "Restart", or use "Force quit" in the launcher's menu |
+| Blurry picture, or everything too small or too big | close the app and run `linux/install.sh --scale PERCENT` with the scale of your monitor |
+| A song does not show the Lossless sign | see [Sound quality](#sound-quality), point 2 |
 | No sound | check that PipeWire or PulseAudio runs (`pactl info`) |
 | Asian titles show as boxes | install the Noto CJK fonts |
 | `setup.sh` stops on a checksum error | delete `.setup-downloads/` and run it again |
@@ -93,6 +169,8 @@ Wine lacks parts of WinRT, WinUI 3 and DirectComposition that the app needs. `st
 
 For development: `stubs/build.sh` rebuilds and reinstalls the shims, `cd stubs/amshim && cargo test --lib --target x86_64-unknown-linux-gnu` runs the tests, and `AMSHIM_TRACE=1` enables detailed traces.
 
+The changes of this fork were written with the help of an AI assistant (Claude) and tested as described under [Status](#status).
+
 ## License
 
-[PolyForm Noncommercial 1.0.0](LICENSE): use, modify and share it freely, except for commercial purposes. Apple Music and Apple are trademarks of Apple Inc.; Windows and WinUI are trademarks of Microsoft.
+[PolyForm Noncommercial 1.0.0](LICENSE): use, modify and share it freely, except for commercial purposes. One file is different: `linux/winefix/rpcfix.c` follows a file of Wine closely and is under the [LGPL 2.1 or later](linux/winefix/COPYING.LIB), as Wine is. Apple Music and Apple are trademarks of Apple Inc.; Windows and WinUI are trademarks of Microsoft.

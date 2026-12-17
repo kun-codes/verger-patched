@@ -118,6 +118,18 @@ pub fn parse_content_range(v: &str) -> Option<(String, Option<(u64, u64)>, Optio
     Some((unit.to_string(), range, len))
 }
 
+/// What is missing when a body broke off after `got` bytes, as positions in the whole file: (first, last, size of the file).
+pub fn missing_part(status: u16, headers: &[(String, String)], got: u64) -> Option<(u64, u64, u64)> {
+    if get(headers, "Content-Encoding").is_some() { return None; }
+    let len: u64 = get(headers, "Content-Length")?.parse().ok()?;
+    let (first, size) = match status {
+        200 => (0, len),
+        206 => { let (_, r, size) = parse_content_range(get(headers, "Content-Range")?)?; (r?.0, size?) }
+        _ => return None,
+    };
+    if got < len { Some((first + got, first + len - 1, size)) } else { None }
+}
+
 #[cfg(test)]
 mod tests {
     #[test]
@@ -173,6 +185,19 @@ mod tests {
         assert_eq!(e.read_at(1, 9), Err(-5));
         assert_eq!(e.all(), Err(-5));
         assert_eq!(Body::full(b"q".to_vec()).all().unwrap(), b"q");
+    }
+    #[test]
+    fn broken_off() {
+        let h = |v: &[(&str, &str)]| v.iter().map(|(a, b)| (a.to_string(), b.to_string())).collect::<Vec<_>>();
+        let part = h(&[("content-length", "1000"), ("Content-Range", "bytes 500-1499/9000")]);
+        assert_eq!(missing_part(206, &part, 0), Some((500, 1499, 9000)));
+        assert_eq!(missing_part(206, &part, 300), Some((800, 1499, 9000)));
+        assert_eq!(missing_part(206, &part, 1000), None);
+        assert_eq!(missing_part(200, &h(&[("Content-Length", "10")]), 4), Some((4, 9, 10)));
+        assert_eq!(missing_part(200, &h(&[("Content-Length", "10"), ("Content-Encoding", "gzip")]), 4), None);
+        assert_eq!(missing_part(206, &h(&[("Content-Length", "10")]), 4), None);
+        assert_eq!(missing_part(200, &h(&[]), 4), None);
+        assert_eq!(missing_part(404, &h(&[("Content-Length", "10")]), 4), None);
     }
     #[test]
     fn content_range() {

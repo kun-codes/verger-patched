@@ -718,6 +718,7 @@ unsafe extern "system" fn cc_get<const I: usize>(o: *mut Obj, v: *mut i32) -> Hr
 unsafe extern "system" fn cc_put<const I: usize>(o: *mut Obj, v: i32) -> Hr { d::<[AtomicI32; 2], 0>(o)[I].store(v, Ordering::Relaxed); S_OK }
 static CACHE_VT: Vtbl<10> = vt!(10, [AtomicI32; 2], 0; cc_get::<0>, cc_put::<0>, cc_get::<1>, cc_put::<1>);
 
+#[derive(Clone)]
 struct Outgoing { method: String, url: String, headers: Vec<(String, String)>, body: Vec<u8>, redirect: bool, decompress: bool, cookies: bool }
 unsafe extern "system" fn f_send(o: *mut Obj, req: *mut Obj, out: *mut *mut Obj) -> Hr {
     *out = std::ptr::null_mut();
@@ -834,7 +835,8 @@ unsafe impl Send for H {}
 impl Drop for H { fn drop(&mut self) { if !self.0.is_null() { unsafe { WinHttpCloseHandle(self.0); } } } }
 unsafe fn last_hr() -> Hr { (0x8007_0000u32 | GetLastError() & 0xffff) as i32 }
 
-unsafe fn transfer(s: &Outgoing) -> Result<Transfer, Hr> {
+type Opened = (H, H, (String, u16, String, Vec<(String, String)>));
+unsafe fn open(s: &Outgoing) -> Result<Opened, Hr> {
     static SESSION: OnceLock<usize> = OnceLock::new();
     let session = *SESSION.get_or_init(|| WinHttpOpen(w("Mozilla/5.0").as_ptr(), 0, std::ptr::null(), std::ptr::null(), 0) as usize) as *mut c_void;
     if session.is_null() { return Err(last_hr()); }
@@ -856,25 +858,56 @@ unsafe fn transfer(s: &Outgoing) -> Result<Transfer, Hr> {
     WinHttpQueryHeaders(req.0, 22, std::ptr::null(), std::ptr::null_mut(), &mut len, std::ptr::null_mut());
     let mut raw = vec![0u16; len as usize / 2 + 1];
     if WinHttpQueryHeaders(req.0, 22, std::ptr::null(), raw.as_mut_ptr() as *mut c_void, &mut len, std::ptr::null_mut()) == 0 { return Err(last_hr()); }
-    let (version, status, reason, headers) = hc::parse_raw_headers(&String::from_utf16_lossy(&raw[..len as usize / 2]));
+    Ok((conn, req, hc::parse_raw_headers(&String::from_utf16_lossy(&raw[..len as usize / 2]))))
+}
+unsafe fn read_body(req: &H, b: &Arc<hc::Body>, label: &str) -> Hr {
+    let mut buf = vec![0u8; 1 << 16];
+    loop {
+        if Arc::strong_count(b) == 1 { return ABORTED; }
+        let mut avail = 0u32;
+        if WinHttpQueryDataAvailable(req.0, &mut avail) == 0 { return last_hr(); }
+        if avail == 0 { return 0; }
+        let mut read = 0u32;
+        if WinHttpReadData(req.0, buf.as_mut_ptr() as *mut c_void, avail.min(buf.len() as u32), &mut read) == 0 { return last_hr(); }
+        if read == 0 { return 0; }
+        b.push(&buf[..read as usize]);
+        if b.len() >> 20 != (b.len() - read as usize) >> 20 { crate::diag::trace(&format!("http: {label} ... {} MB", b.len() >> 20)); }
+    }
+}
+const ABORTED: Hr = 0x8000_4004u32 as i32;
+const CONNECTION_LOST: Hr = 0x8007_2EFEu32 as i32;
+
+unsafe fn transfer(s: &Outgoing) -> Result<Transfer, Hr> {
+    let (conn, req, (version, status, reason, headers)) = open(s)?;
     let range = hc::get(&s.headers, "Range").unwrap_or_default();
     if status != 200 || s.method != "GET" || s.url.contains("streamingaudio") { crate::diag::trace(&format!("http: {} {} headers {status} range [{range}] len {:?}", s.method, s.url.split('?').next().unwrap_or(""), hc::get(&headers, "Content-Length"))); }
     let body = Arc::new(hc::Body::new());
     let (b, label) = (body.clone(), format!("{} {} -> {status}", s.method, s.url));
+    let again = if s.method == "GET" && s.body.is_empty() { Some((s.clone(), headers.clone())) } else { None };
     std::thread::spawn(move || unsafe {
-        let (_conn, req) = (conn, req);
-        let mut buf = vec![0u8; 1 << 16];
-        let err = loop {
-            if Arc::strong_count(&b) == 1 { break 0x8000_4004u32 as i32; }
-            let mut avail = 0u32;
-            if WinHttpQueryDataAvailable(req.0, &mut avail) == 0 { break last_hr(); }
-            if avail == 0 { break 0; }
-            let mut read = 0u32;
-            if WinHttpReadData(req.0, buf.as_mut_ptr() as *mut c_void, avail.min(buf.len() as u32), &mut read) == 0 { break last_hr(); }
-            if read == 0 { break 0; }
-            b.push(&buf[..read as usize]);
-            if b.len() >> 20 != (b.len() - read as usize) >> 20 { crate::diag::trace(&format!("http: {label} ... {} MB", b.len() >> 20)); }
+        let mut link = (req, conn);
+        let mut tries = 0;
+        let err = 'body: loop {
+            let mut err = read_body(&link.0, &b, &label);
+            if err == ABORTED { break err; }
+            // A connection that breaks off goes on from the same byte. The player would otherwise drop to a lower quality, and its way back up can end the song.
+            let Some((s, headers)) = &again else { break err };
+            let Some((first, last, size)) = hc::missing_part(status, headers, b.len() as u64) else { break err };
+            if err >= 0 { err = CONNECTION_LOST; }
+            let mut s = s.clone();
+            hc::set(&mut s.headers, "Range", &format!("bytes={first}-{last}"));
+            loop {
+                tries += 1;
+                if tries > 4 || Arc::strong_count(&b) == 1 { break 'body err; }
+                crate::diag::trace(&format!("http: {label} broke off after {} bytes ({err:#x}), try {tries} from {first}", b.len()));
+                std::thread::sleep(std::time::Duration::from_millis([0, 500, 1000, 2000][tries - 1]));
+                let Ok((conn, req, (_, status, _, h))) = open(&s) else { continue };
+                if status == 206 && hc::get(&h, "Content-Encoding").is_none() && hc::get(&h, "Content-Range").and_then(hc::parse_content_range).is_some_and(|(_, r, n)| r == Some((first, last)) && n == Some(size)) { link = (req, conn); break; }
+                crate::diag::trace(&format!("http: {label} cannot go on, the server answers {status}"));
+                break 'body err;
+            }
         };
+        drop(link);
         b.finish(err);
         crate::diag::trace(&format!("http: {label} ({} bytes{})", b.len(), if err < 0 { format!(", failed {err:#x}") } else { String::new() }));
         if let (Some(d), Ok(all)) = (std::env::var_os("AMSHIM_HTTPDUMP"), b.all()) {

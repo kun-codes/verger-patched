@@ -33,12 +33,26 @@ fn line(chan: &str, level: i32, event: &str, fields: &[String]) -> String {
 unsafe extern "system" fn ok(_: *mut Obj) -> Hr { S_OK }
 unsafe extern "system" fn add_event(_: *mut Obj, _h: *mut Obj, token: *mut i64) -> Hr { *token = 1; S_OK }
 
+/// The app's audio process logs the format of the stream it decodes. The line goes to stubs/mpris.py, which shows it.
+fn playing_format(event: &str) {
+    static OUT: OnceLock<Option<std::net::UdpSocket>> = OnceLock::new();
+    if !event.contains("mediaFormatinfo") { return; }
+    let out = OUT.get_or_init(|| {
+        let port: u16 = std::env::var("AMSHIM_MPRIS").ok()?.parse().ok()?;
+        let s = std::net::UdpSocket::bind("127.0.0.1:0").ok()?;
+        s.connect(("127.0.0.1", port)).ok()?;
+        Some(s)
+    });
+    if let Some(s) = out { let _ = s.send(format!("format\n{event}").as_bytes()); }
+}
+
 struct Channel { name: String }
 static CHANNEL_IIDS: [(Guid, usize); 4] = [(IID_CHANNEL, 0), (IID_CLOSABLE, 1), (IID_CHANNEL2, 2), (IID_TARGET, 3)];
 unsafe fn new_channel(name: *mut c_void) -> *mut Obj {
     make(T_CHANNEL, &[CHANNEL_VT.0.as_ptr(), CLOSE_VT.0.as_ptr(), CHANNEL2_VT.0.as_ptr(), TARGET_VT.0.as_ptr()], &CHANNEL_IIDS, Channel { name: hstring_to_string(name) })
 }
 fn emit<const K: usize>(o: *mut Obj, level: i32, event: &str, fields: *mut Obj) {
+    playing_format(event);
     unsafe {
         let f = ours::<Fields>(fields, T_FIELDS).map(|f| f.0.lock().unwrap().clone()).unwrap_or_default();
         crate::diag::trace(&line(&d::<Channel, K>(o).name, level, event, &f));

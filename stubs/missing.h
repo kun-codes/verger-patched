@@ -9,31 +9,94 @@ typedef LONG NTSTATUS_;
 typedef NTSTATUS_ (WINAPI *setiocompl_fn)(HANDLE, ULONG_PTR, ULONG_PTR, NTSTATUS_, ULONG_PTR);
 static setiocompl_fn pNtSetIoCompletion;
 
-typedef struct assoc { HANDLE iocp, wait, target; void *key, *apc; NTSTATUS_ st; ULONG_PTR info; volatile LONG state; } assoc;
+/* Wait completion packets ("post this completion as soon as that object is signalled"), which Wine does not have.
+   The waits run on threads of their own and not in the thread pool, because a cancel has to say for certain whether the signal
+   had come before it: CoreMessaging asks for that, and a signal that was taken but reported as "cancelled" is a wake-up that
+   nobody ever gets. The pool drops such a signal. Here the waiting thread itself answers the cancel. */
+enum { CANCELLED, ARMED, FIRED, CANCELLING };
+typedef struct {
+    HANDLE iocp, target; void *key, *apc; NTSTATUS_ st; ULONG_PTR info;
+    int state, refs;    /* refs: one for the table, one for the waiting thread, one for a cancel in progress */
+    struct waiter *w;
+} assoc;
+#define NWAIT (MAXIMUM_WAIT_OBJECTS - 1)
+typedef struct waiter { HANDLE changed; int n; assoc *a[NWAIT]; struct waiter *next; } waiter;
 #define NPKT 4096
 static struct { HANDLE h; assoc *a; } pkts[NPKT];
-static SRWLOCK pktlock = SRWLOCK_INIT;
+static waiter *waiters;
+static SRWLOCK pktlock = SRWLOCK_INIT;              /* guards all of the above */
+static CONDITION_VARIABLE pktdone = CONDITION_VARIABLE_INIT;
+static BOOLEAN (WINAPI *shutting_down)(void);       /* the waiting threads are gone then */
+
+static void assoc_drop(assoc *a) { if (a && !--a->refs) { CloseHandle(a->iocp); CloseHandle(a->target); free(a); } }
 
 static assoc **slot_for(HANDLE h, BOOL create)
 {
     for (int i = 0; i < NPKT; i++) if (pkts[i].h == h) return &pkts[i].a;
-    if (create) for (int i = 0; i < NPKT; i++) if (!pkts[i].h) { pkts[i].h = h; pkts[i].a = NULL; return &pkts[i].a; }
+    if (!create) return NULL;
+    for (int pass = 0; pass < 2; pass++) {
+        for (int i = 0; i < NPKT; i++) if (!pkts[i].h) { pkts[i].h = h; pkts[i].a = NULL; return &pkts[i].a; }
+        /* Closing a packet is not seen here, so the table can fill up: give the slots back that wait for nothing. */
+        for (int i = 0; i < NPKT; i++)
+            if (!pkts[i].a || pkts[i].a->state < ARMED || pkts[i].a->state == FIRED) { assoc_drop(pkts[i].a); pkts[i].h = NULL; pkts[i].a = NULL; }
+    }
     return NULL;
 }
 
-static void CALLBACK wcp_fire(void *ctx, BOOLEAN timeout)
+static void wcp_post(assoc *a)
 {
-    assoc *a = ctx;
-    if (InterlockedCompareExchange(&a->state, 2, 1) != 1) return;
+    a->state = FIRED;
     pNtSetIoCompletion(a->iocp, (ULONG_PTR)a->key, (ULONG_PTR)a->apc, a->st, a->info);
-    CloseHandle(a->iocp); CloseHandle(a->target);
 }
 
-static BOOL wcp_disarm(assoc *a)
+static DWORD WINAPI waiter_main(void *arg)
 {
-    if (!a || InterlockedCompareExchange(&a->state, 0, 1) != 1) return FALSE;
-    UnregisterWaitEx(a->wait, INVALID_HANDLE_VALUE);
-    CloseHandle(a->iocp); CloseHandle(a->target);
+    waiter *w = arg;
+    HANDLE h[NWAIT + 1];
+    AcquireSRWLockExclusive(&pktlock);
+    for (;;) {
+        int n = w->n;
+        h[0] = w->changed;
+        for (int i = 0; i < n; i++) h[i + 1] = w->a[i]->target;
+        ReleaseSRWLockExclusive(&pktlock);
+        DWORD r = WaitForMultipleObjects(n + 1, h, FALSE, INFINITE);
+        AcquireSRWLockExclusive(&pktlock);          /* a[0..n) is as before: only this thread takes entries out */
+        if (r > WAIT_OBJECT_0 && r <= WAIT_OBJECT_0 + n) wcp_post(w->a[r - WAIT_OBJECT_0 - 1]);
+        else if (r >= WAIT_ABANDONED_0 + 1 && r <= WAIT_ABANDONED_0 + n) wcp_post(w->a[r - WAIT_ABANDONED_0 - 1]);
+        int keep = 0;
+        for (int i = 0; i < w->n; i++) {
+            assoc *a = w->a[i];
+            if (a->state == CANCELLING) { if (WaitForSingleObject(a->target, 0) == WAIT_OBJECT_0) wcp_post(a); else a->state = CANCELLED; }
+            else if (r == WAIT_FAILED && a->state == ARMED && WaitForSingleObject(a->target, 0) == WAIT_FAILED) a->state = CANCELLED;
+            if (a->state == ARMED) w->a[keep++] = a; else assoc_drop(a);
+        }
+        w->n = keep;
+        WakeAllConditionVariable(&pktdone);
+    }
+}
+
+/* under pktlock: ends the wait; TRUE when it ended without the signal */
+static BOOL wcp_cancel(assoc *a)
+{
+    if (!a || (a->state != ARMED && a->state != CANCELLING)) return FALSE;
+    a->refs++;
+    a->state = CANCELLING;
+    SetEvent(a->w->changed);
+    while (a->state == CANCELLING && !(shutting_down && shutting_down())) SleepConditionVariableSRW(&pktdone, &pktlock, 1000, 0);
+    if (a->state == CANCELLING) a->state = CANCELLED;
+    BOOL cancelled = a->state != FIRED;
+    assoc_drop(a);
+    return cancelled;
+}
+
+/* under pktlock: puts `a` (may be NULL) into the packet's slot; a wait the packet still had is cancelled first */
+static BOOL pkt_set(HANDLE pkt, assoc *a)
+{
+    assoc **s;
+    while ((s = slot_for(pkt, TRUE)) && *s && ((*s)->state == ARMED || (*s)->state == CANCELLING)) wcp_cancel(*s);
+    if (!s) return FALSE;
+    assoc_drop(*s);
+    *s = a;
     return TRUE;
 }
 
@@ -42,8 +105,7 @@ static NTSTATUS_ WINAPI my_NtCreateWaitCompletionPacket(HANDLE *out, ACCESS_MASK
     HANDLE h = CreateEventW(NULL, FALSE, FALSE, NULL);
     if (!h) return (NTSTATUS_)0xC0000017;
     AcquireSRWLockExclusive(&pktlock);
-    assoc **s = slot_for(h, TRUE);
-    if (s) *s = NULL;
+    pkt_set(h, NULL);   /* same handle value as an old packet: that one was closed, and Windows cancels its wait then */
     ReleaseSRWLockExclusive(&pktlock);
     *out = h;
     return ST_OK;
@@ -54,27 +116,40 @@ static NTSTATUS_ WINAPI my_NtAssociateWaitCompletionPacket(HANDLE pkt, HANDLE io
 {
     assoc *a = calloc(1, sizeof(*a));
     HANDLE me = GetCurrentProcess();
+    if (!a) return (NTSTATUS_)0xC0000017;
     if (!DuplicateHandle(me, target, me, &a->target, 0, FALSE, DUPLICATE_SAME_ACCESS)) { free(a); return (NTSTATUS_)0xC0000008; }
     if (!DuplicateHandle(me, iocp, me, &a->iocp, 0, FALSE, DUPLICATE_SAME_ACCESS)) { CloseHandle(a->target); free(a); return (NTSTATUS_)0xC0000008; }
-    a->key = key; a->apc = apc; a->st = st; a->info = info; a->state = 1;
+    a->key = key; a->apc = apc; a->st = st; a->info = info; a->state = CANCELLED; a->refs = 1;
     if (already) *already = FALSE;
-    if (!RegisterWaitForSingleObject(&a->wait, a->target, wcp_fire, a, INFINITE, WT_EXECUTEONLYONCE)) { CloseHandle(a->iocp); CloseHandle(a->target); free(a); return (NTSTATUS_)0xC0000008; }
     AcquireSRWLockExclusive(&pktlock);
-    assoc **s = slot_for(pkt, TRUE), *old = s ? *s : NULL;
-    if (s) *s = a;
+    if (!pkt_set(pkt, a)) { assoc_drop(a); ReleaseSRWLockExclusive(&pktlock); return (NTSTATUS_)0xC0000017; }
+    if (WaitForSingleObject(a->target, 0) == WAIT_OBJECT_0) {
+        wcp_post(a);
+        if (already) *already = TRUE;
+    } else {
+        waiter *w = waiters;
+        while (w && w->n == NWAIT) w = w->next;
+        if (!w && (w = calloc(1, sizeof(*w)))) {
+            HANDLE t = (w->changed = CreateEventW(NULL, FALSE, FALSE, NULL)) ? CreateThread(NULL, 0, waiter_main, w, 0, NULL) : NULL;
+            if (t) { CloseHandle(t); w->next = waiters; waiters = w; }
+            else { if (w->changed) CloseHandle(w->changed); free(w); w = NULL; }
+        }
+        if (!w) { pkt_set(pkt, NULL); ReleaseSRWLockExclusive(&pktlock); return (NTSTATUS_)0xC0000017; }
+        a->state = ARMED; a->w = w; a->refs++;
+        w->a[w->n++] = a;
+        SetEvent(w->changed);
+    }
     ReleaseSRWLockExclusive(&pktlock);
-    if (wcp_disarm(old)) OutputDebugStringA("pkgshim: wait packet re-associated while armed\n");
     return ST_OK;
 }
 
 static NTSTATUS_ WINAPI my_NtCancelWaitCompletionPacket(HANDLE pkt, BOOLEAN remove_signaled)
 {
-    AcquireSRWLockShared(&pktlock);
-    assoc **s = slot_for(pkt, FALSE);
-    assoc *a = s ? *s : NULL;
-    ReleaseSRWLockShared(&pktlock);
-    if (!a || wcp_disarm(a)) return ST_OK;
-    return ST_PENDING;
+    AcquireSRWLockExclusive(&pktlock);
+    assoc **s = slot_for(pkt, FALSE), *a = s ? *s : NULL;
+    NTSTATUS_ st = !a || a->state == CANCELLED ? (NTSTATUS_)0xC0000120 : wcp_cancel(a) ? ST_OK : ST_PENDING;
+    ReleaseSRWLockExclusive(&pktlock);
+    return st;
 }
 
 static NTSTATUS_ WINAPI my_NtQueryWnfStateData(void *name, void *type, void *scope, ULONG *stamp, void *buf, ULONG *size)
@@ -209,7 +284,7 @@ static struct { const char *name; void *fn; } fixes[] = {
     {"SHGetKnownFolderPath", NULL},
     {"FindResourceW", NULL}, {"FindResourceExW", NULL}, {"LoadResource", NULL},
     {"RaiseFailFastException", NULL},
-    {"CreateWindowExW", NULL},
+    {"CreateWindowExW", NULL}, {"SetCursor", NULL},
     {"OpenThemeData", NULL},
     {"AddPointerInteractionContext", my_zero}, {"RemovePointerInteractionContext", my_zero}, {"ProcessPointerFramesInteractionContext", NULL},
     {"ResetInteractionContext", my_zero}, {"StopInteractionContext", my_zero}, {"SetPivotInteractionContext", my_zero},
@@ -318,9 +393,41 @@ static const struct { const char *dll, *name; } procfixes[] = {
     {"msctf.dll", "TF_Notify"},
 };
 static FARPROC (WINAPI *real_GetProcAddress)(HMODULE, LPCSTR);
+
+/* user32 ordinal 2582, NtUserScheduleDispatchNotification. CoreMessaging calls it when a thread gets work below input
+   priority, and marks the thread "notification on its way"; while the mark is set it asks for nothing more. Windows then
+   posts message 0x60 with wparam 0 to the thread's adapter window, and its handler clears the mark. Wine only answers 2
+   ("scheduled"), so the one thing left is the 10 ms fallback timer that CoreMessaging sets itself. A WM_TIMER that comes
+   while the dispatcher is suspended is dropped for good: the mark stays set, and the thread never takes that work again.
+   On the thread that routes pointer input this left the window without a mouse. So post the message, as Windows does. */
+#define WM_DISPATCH_NOTIFICATION 0x60
+static int (WINAPI *real_ScheduleDispatchNotification)(HWND);
+static void CALLBACK dispatch_due(PTP_CALLBACK_INSTANCE i, void *hwnd, PTP_TIMER t)
+{
+    char cls[32];
+    CloseThreadpoolTimer(t);
+    if (GetClassNameA(hwnd, cls, sizeof(cls)) && !strcmp(cls, "DcppUserAdapterWindowClass"))
+        PostMessageW(hwnd, WM_DISPATCH_NOTIFICATION, 0, 0);
+}
+static int WINAPI my_ScheduleDispatchNotification(HWND hwnd)
+{
+    int r = real_ScheduleDispatchNotification(hwnd);
+    PTP_TIMER t = r == 2 ? CreateThreadpoolTimer(dispatch_due, hwnd, NULL) : NULL;
+    if (t) {
+        LARGE_INTEGER due = {.QuadPart = -10 * 10000};     /* 10 ms, as the timer: waiting input goes first */
+        FILETIME ft = {due.LowPart, due.HighPart};
+        SetThreadpoolTimer(t, &ft, 0, 0);
+    }
+    return r;
+}
+
 static FARPROC WINAPI my_GetProcAddress(HMODULE m, LPCSTR name)
 {
     char path[MAX_PATH];
+    if (name == MAKEINTRESOURCEA(2582) && m == GetModuleHandleW(L"user32.dll")) {
+        FARPROC p = real_GetProcAddress(m, name);
+        if (p) { real_ScheduleDispatchNotification = (void *)p; return (FARPROC)my_ScheduleDispatchNotification; }
+    }
     if (!IS_INTRESOURCE(name) && GetModuleFileNameA(m, path, MAX_PATH)) {
         const char *base = strrchr(path, '\\') ? strrchr(path, '\\') + 1 : path;
         for (size_t i = 0; i < sizeof(procfixes) / sizeof(*procfixes); i++) {
@@ -340,6 +447,7 @@ static void missing_init(void)
     NTSTATUS_ (WINAPI *reg)(ULONG, void *, void *, void **) = (void *)GetProcAddress(nt, "LdrRegisterDllNotification");
     void *cookie;
     pNtSetIoCompletion = (setiocompl_fn)GetProcAddress(nt, "NtSetIoCompletion");
+    shutting_down = (void *)GetProcAddress(nt, "RtlDllShutdownInProgress");
     HMODULE cb = LoadLibraryW(L"combase.dll");
     for (size_t i = 0; i < sizeof(fixes) / sizeof(*fixes); i++)
         if (!fixes[i].fn && !strncmp(fixes[i].name, "HSTRING_User", 12)) {

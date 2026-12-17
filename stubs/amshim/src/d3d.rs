@@ -283,6 +283,17 @@ unsafe extern "system" fn enqueue_set_event(o: *mut Obj, event: *mut c_void) -> 
     S_OK
 }
 
+#[link(name = "ntdll")]
+extern "system" { fn RtlDllShutdownInProgress() -> u8; }
+static ORIG_DEVICE_RELEASE: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+/// While the process ends, its other threads are gone, wined3d's drawing threads too. Destroying a device waits for such a
+/// thread and would never return (AMP.Utils.dll lets go of its Direct2D factory in a static destructor, which is harmless
+/// on Windows). So nothing is destroyed any more at that point; the end of the process frees everything.
+unsafe extern "system" fn device_release(o: *mut Obj) -> u32 {
+    if RtlDllShutdownInProgress() != 0 { return 1; }
+    std::mem::transmute::<usize, unsafe extern "system" fn(*mut Obj) -> u32>(*ORIG_DEVICE_RELEASE.get().unwrap())(o)
+}
+
 unsafe fn hook_sharing(dev: *mut Obj) {
     let mut ctx = std::ptr::null_mut();
     slot::<unsafe extern "system" fn(*mut Obj, *mut *mut Obj)>(dev, 40)(dev, &mut ctx);
@@ -305,7 +316,12 @@ unsafe fn hook_sharing(dev: *mut Obj) {
     }
     const IID_DXGI_DEVICE2: Guid = Guid(0x05008617, 0xfbfd, 0x4051, [0xa7, 0x90, 0x14, 0x48, 0x84, 0xb4, 0xf6, 0xa9]);
     let d2 = qi(dev, &IID_DXGI_DEVICE2);
-    if !d2.is_null() { patch_vtbl(d2, 16, enqueue_set_event as *const ()); release(d2); }
+    if !d2.is_null() {
+        patch_vtbl(d2, 16, enqueue_set_event as *const ());
+        ORIG_DEVICE_RELEASE.get_or_init(|| *(*d2).vtbl.add(2) as usize);
+        patch_vtbl(d2, 2, device_release as *const ());
+        release(d2);
+    }
     patch_vtbl(dev, 28, open_shared as *const ());
     let d1 = qi(dev, &IID_D3D11_DEVICE1);
     if !d1.is_null() { patch_vtbl(d1, 28, open_shared as *const ()); patch_vtbl(d1, 48, open_shared as *const ()); release(d1); }
@@ -355,13 +371,17 @@ pub unsafe fn hook_dxgi() {
     release(fac);
 }
 
+#[link(name = "user32")]
+extern "system" { fn DestroyWindow(h: *mut c_void) -> i32; }
 unsafe extern "system" fn swapchain_for_composition(fac: *mut Obj, dev: *mut Obj, desc: *const c_void, restrict: *mut Obj, out: *mut *mut Obj) -> Hr {
     let class: Vec<u16> = "Static\0".encode_utf16().collect();
     let hwnd = crate::folders::create_window_ex_w(0, class.as_ptr(), std::ptr::null(), 0x8000_0000, 0, 0, 1, 1,
         std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut());
     if hwnd.is_null() { return E_FAIL; }
-    slot::<unsafe extern "system" fn(*mut Obj, *mut Obj, *mut c_void, *const c_void, *const c_void, *mut Obj, *mut *mut Obj) -> Hr>(fac, 15)(
-        fac, dev, hwnd, desc, std::ptr::null(), restrict, out)
+    let hr = slot::<unsafe extern "system" fn(*mut Obj, *mut Obj, *mut c_void, *const c_void, *const c_void, *mut Obj, *mut *mut Obj) -> Hr>(fac, 15)(
+        fac, dev, hwnd, desc, std::ptr::null(), restrict, out);
+    if hr >= 0 && !out.is_null() && !(*out).is_null() { crate::dcomp::register_swapchain(*out, hwnd); } else { DestroyWindow(hwnd); }
+    hr
 }
 
 unsafe extern "system" fn wait_vblank(_: *mut Obj) -> Hr {

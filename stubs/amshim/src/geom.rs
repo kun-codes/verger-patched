@@ -199,8 +199,25 @@ pub fn ellipse_contains(e: [f32; 4], m: Option<&[f32; 6]>, p: [f32; 2]) -> bool 
     dx * dx + dy * dy <= 1.0
 }
 
+/// The clip rectangle as whole pixels inside a target of this size.
+pub fn scissor(clip: Option<[f32; 4]>, w: u32, h: u32) -> [i32; 4] {
+    let (w, h) = (w as i32, h as i32);
+    let Some(c) = clip else { return [0, 0, w, h] };
+    let (l, t) = ((c[0].round() as i32).clamp(0, w), (c[1].round() as i32).clamp(0, h));
+    [l, t, (c[2].round() as i32).clamp(l, w), (c[3].round() as i32).clamp(t, h)]
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn scissor_of_batches() {
+        assert_eq!(super::scissor(None, 1908, 1156), [0, 0, 1908, 1156]);
+        assert_eq!(super::scissor(Some([112.99999, 204.0, 1893.0, 1141.0]), 1908, 1156), [113, 204, 1893, 1141]);
+        assert_eq!(super::scissor(Some([-20.0, -5.5, 4000.0, 50.4]), 1908, 1156), [0, 0, 1908, 50]);
+        assert_eq!(super::scissor(Some([50.0, 60.0, 40.0, 10.0]), 100, 100), [50, 60, 50, 60]);
+        assert_eq!(super::scissor(Some([300.0, 300.0, 400.0, 400.0]), 100, 100), [100, 100, 100, 100]);
+        assert_eq!(super::scissor(Some([f32::MIN, f32::MIN, f32::MAX, f32::MAX]), 100, 80), [0, 0, 100, 80]);
+    }
     #[test]
     fn ellipses() {
         use super::{ellipse_bounds as b, ellipse_contains as c};

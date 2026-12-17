@@ -65,16 +65,21 @@ unsafe extern "system" fn priv_unk<const S: usize>(_: *mut Obj) -> Hr {
     crate::diag::trace(&format!("d2d private slot {S} not implemented, from {}", crate::diag::caller(1)));
     E_NOTIMPL
 }
-unsafe extern "system" fn priv_ok<const S: usize>(_: *mut Obj) -> Hr {
-    static SEEN: std::sync::Mutex<u64> = std::sync::Mutex::new(0);
-    let mut seen = SEEN.lock().unwrap();
-    if *seen & (1 << (S % 64)) == 0 { *seen |= 1 << (S % 64); crate::diag::trace(&format!("d2d private slot {S} ignored")); }
-    S_OK
-}
 macro_rules! priv_vtbl {
     ($($s:literal),*) => { [t_qi::<0> as *const (), t_addref::<0> as *const (), t_release::<0> as *const (), $(priv_unk::<$s> as *const ()),*] };
 }
 static DEVICE_PRIV_VTBL: Vtbl<20> = Vtbl(priv_vtbl!(3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19));
+/// Clip rectangle of the next draw-list batches, per device context.
+static BATCH_CLIPS: Mutex<Vec<(usize, [f32; 4])>> = Mutex::new(Vec::new());
+/// Private slot 10: replaces the clip rectangle (target pixels, the caller resets the transform first); null takes it away.
+/// Without it, everything the compositor draws in small pieces (edges, text) runs over the edge of scrolled areas.
+unsafe extern "system" fn ctx_set_clip(o: *mut Obj, r: *const [f32; 4], _antialias: u32) -> Hr {
+    let dc = outer(o) as usize;
+    let mut clips = BATCH_CLIPS.lock().unwrap();
+    clips.retain(|c| c.0 != dc);
+    if let Some(r) = r.as_ref() { clips.push((dc, *r)); }
+    S_OK
+}
 unsafe fn bind_target(dc: *mut Obj) {
     const IID_BITMAP1: Guid = Guid(0xa898a84c, 0x3873, 0x4588, [0xb0, 0x8b, 0xeb, 0xbf, 0x97, 0x8d, 0xf0, 0x41]);
     const IID_TEXTURE2D: Guid = Guid(0x6f15aaf2, 0xd208, 0x4e89, [0x9a, 0xb4, 0x48, 0x95, 0x35, 0xd3, 0x4f, 0x9c]);
@@ -104,7 +109,7 @@ unsafe fn bind_target(dc: *mut Obj) {
                 slot::<unsafe extern "system" fn(*mut Obj, u32, *const *mut Obj, *mut Obj)>(ctx, 33)(ctx, 1, &rtv, std::ptr::null_mut());
                 let vp = [0.0f32, 0.0, d[0] as f32, d[1] as f32, 0.0, 1.0];
                 slot::<unsafe extern "system" fn(*mut Obj, u32, *const [f32; 6])>(ctx, 44)(ctx, 1, &vp);
-                let sc = [0i32, 0, d[0] as i32, d[1] as i32];
+                let sc = crate::geom::scissor(BATCH_CLIPS.lock().unwrap().iter().find(|c| c.0 == dc as usize).map(|c| c.1), d[0], d[1]);
                 slot::<unsafe extern "system" fn(*mut Obj, u32, *const [i32; 4])>(ctx, 45)(ctx, 1, &sc);
                 release(ctx);
             }
@@ -442,7 +447,7 @@ unsafe extern "system" fn ctx_bitmap_from_surface(o: *mut Obj, src: *mut Obj, pr
 static CONTEXT_PRIV_VTBL: Vtbl<20> = Vtbl({
     let mut v = priv_vtbl!(103, 104, 105, 106, 107, 108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119);
     v[7] = ctx_apply_state as *const ();
-    v[10] = priv_ok::<110> as *const ();
+    v[10] = ctx_set_clip as *const ();
     v[9] = ctx_update_rect as *const ();
     v[12] = ctx_bitmap_from_surface as *const ();
     v[15] = ctx_draw_batch as *const ();
@@ -571,6 +576,13 @@ unsafe fn source_bitmap(image: *mut Obj, depth: u32) -> Option<*mut Obj> {
 unsafe extern "system" fn draw_image(ctx: *mut Obj, image: *mut Obj, offset: *const [f32; 2], rect: *const [f32; 4], interp: u32, mode: u32) {
     let orig: unsafe extern "system" fn(*mut Obj, *mut Obj, *const [f32; 2], *const [f32; 4], u32, u32) = std::mem::transmute(*ORIG_DRAW_IMAGE.get().unwrap());
     let effect = !image.is_null() && EFFECTS.lock().unwrap().iter().any(|e| e.0 == image as usize);
+    if effect && EFFECTS.lock().unwrap().iter().any(|e| e.0 == image as usize && e.2 == crate::d2dmesh::CLSID_MESH) {
+        if let Some(b) = source_bitmap(image, 0) {
+            crate::d2dmesh::draw(ctx, b, offset.as_ref().copied().unwrap_or([0.0; 2]));
+            release(b);
+        }
+        return;
+    }
     if effect {
         if let Some((px, w, h, x, y)) = render_image(ctx, image, 0) {
             let props = BitmapProps1 { fmt: 87, alpha: 1, dpi_x: 96.0, dpi_y: 96.0, options: 0, ctx: std::ptr::null_mut() };
@@ -700,7 +712,9 @@ pub unsafe extern "system" fn D2D1CreateFactory(_ty: u32, iid: *const Guid, opts
     slot::<unsafe extern "system" fn(*mut Obj, *const Guid, *mut *mut Obj) -> Hr>(f as *mut Obj, 0)(f as *mut Obj, iid, out)
 }
 
-pub unsafe fn compose(d3d: *mut Obj, target: *mut Obj, fmt: u32, layers: &[(*mut Obj, f32, f32)], bg: [f32; 4]) -> bool {
+pub struct Layer { pub tex: *mut Obj, pub fmt: u32, pub opaque: bool, pub m: [f32; 6], pub clip: Option<[f32; 4]>, pub opacity: f32 }
+
+pub unsafe fn compose(d3d: *mut Obj, target: *mut Obj, fmt: u32, layers: &[Layer], bg: [f32; 4]) -> bool {
     static DC: Mutex<usize> = Mutex::new(0);
     const IID_DXGI_DEVICE: Guid = Guid(0x54ec77fa, 0x1377, 0x44e6, [0x8c, 0x32, 0x88, 0xfd, 0x5f, 0x44, 0xc8, 0x4c]);
     const IID_SURFACE: Guid = Guid(0xcafcb56c, 0x6ac3, 0x4889, [0xbf, 0x47, 0x9e, 0x23, 0xbb, 0xd2, 0x60, 0xec]);
@@ -723,28 +737,35 @@ pub unsafe fn compose(d3d: *mut Obj, target: *mut Obj, fmt: u32, layers: &[(*mut
     let dc = *slot_dc as *mut Obj;
     #[repr(C)]
     struct Props { fmt: u32, alpha: u32, dpi_x: f32, dpi_y: f32, options: u32, ctx: *mut c_void }
-    let bitmap = |tex: *mut Obj, options: u32| -> *mut Obj {
+    let bitmap = |tex: *mut Obj, fmt: u32, alpha: u32, options: u32| -> *mut Obj {
         let surf = qi(tex, &IID_SURFACE);
         if surf.is_null() { return surf; }
-        let p = Props { fmt, alpha: 1, dpi_x: 96.0, dpi_y: 96.0, options, ctx: std::ptr::null_mut() };
+        let p = Props { fmt, alpha, dpi_x: 96.0, dpi_y: 96.0, options, ctx: std::ptr::null_mut() };
         let mut b = std::ptr::null_mut();
         slot::<unsafe extern "system" fn(*mut Obj, *mut Obj, *const Props, *mut *mut Obj) -> Hr>(dc, 62)(dc, surf, &p, &mut b);
         release(surf);
         b
     };
-    let tb = bitmap(target, 1 | 2);
+    let tb = bitmap(target, fmt, 1, 1 | 2);
     if tb.is_null() { return false; }
     slot::<unsafe extern "system" fn(*mut Obj, *mut Obj)>(dc, 74)(dc, tb);
     slot::<unsafe extern "system" fn(*mut Obj)>(dc, 48)(dc);
-    slot::<unsafe extern "system" fn(*mut Obj, *const [f32; 6])>(dc, 30)(dc, &[1.0, 0.0, 0.0, 1.0, 0.0, 0.0]);
+    let transform = slot::<unsafe extern "system" fn(*mut Obj, *const [f32; 6])>(dc, 30);
+    const IDENTITY: [f32; 6] = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
+    transform(dc, &IDENTITY);
     slot::<unsafe extern "system" fn(*mut Obj, *const [f32; 4])>(dc, 47)(dc, &bg);
-    for &(tex, x, y) in layers {
-        let b = bitmap(tex, 0);
+    for l in layers {
+        let b = bitmap(l.tex, l.fmt, if l.opaque { 3 } else { 1 }, 0);
         if b.is_null() { continue; }
         let mut size = [0f32; 2];
         slot::<unsafe extern "system" fn(*mut Obj, *mut [f32; 2]) -> *mut [f32; 2]>(b, 4)(b, &mut size);
-        let dst = [x, y, x + size[0], y + size[1]];
-        slot::<unsafe extern "system" fn(*mut Obj, *mut Obj, *const [f32; 4], f32, u32, *const [f32; 4])>(dc, 26)(dc, b, &dst, 1.0, 0, std::ptr::null());
+        // 1: aliased clip edge, nearest pixel (0) unless the layer is scaled
+        if let Some(c) = &l.clip { slot::<unsafe extern "system" fn(*mut Obj, *const [f32; 4], u32)>(dc, 45)(dc, c, 1); }
+        transform(dc, &l.m);
+        let filter = (l.m[..4] != IDENTITY[..4]) as u32;
+        slot::<unsafe extern "system" fn(*mut Obj, *mut Obj, *const [f32; 4], f32, u32, *const [f32; 4])>(dc, 26)(dc, b, &[0.0, 0.0, size[0], size[1]], l.opacity, filter, std::ptr::null());
+        transform(dc, &IDENTITY);
+        if l.clip.is_some() { slot::<unsafe extern "system" fn(*mut Obj)>(dc, 46)(dc); }
         release(b);
     }
     let hr = slot::<unsafe extern "system" fn(*mut Obj, *mut u64, *mut u64) -> Hr>(dc, 49)(dc, std::ptr::null_mut(), std::ptr::null_mut());
@@ -935,6 +956,7 @@ pub unsafe extern "system" fn amshim_init_d2d() {
     let iid = IID_ID2D1FACTORY1;
     let mut f = std::ptr::null_mut();
     if D2D1CreateFactory(0, &iid, std::ptr::null(), &mut f) >= 0 && !f.is_null() {
+        crate::d2dmesh::hook_factory(f);
         let mut g = std::ptr::null_mut();
         let r = RectF { l: 0.0, t: 0.0, r: 1.0, b: 1.0 };
         if slot::<unsafe extern "system" fn(*mut Obj, *const RectF, *mut *mut Obj) -> Hr>(f, 5)(f, &r, &mut g) >= 0 && !g.is_null() {

@@ -53,6 +53,12 @@ pub mod mfengine;
 #[cfg(windows)]
 pub mod agileref;
 pub mod uri;
+#[cfg(windows)]
+pub mod uriescape;
+#[cfg(windows)]
+pub mod deferral;
+#[cfg(windows)]
+pub mod audio;
 pub mod numfmt;
 pub mod datawriter;
 pub mod xmltree;
@@ -72,6 +78,8 @@ pub mod coremsg;
 #[cfg(windows)]
 pub mod d2d;
 #[cfg(windows)]
+pub mod d2dmesh;
+#[cfg(windows)]
 pub mod d3d;
 #[cfg(windows)]
 pub mod diag;
@@ -90,6 +98,7 @@ pub unsafe extern "system" fn DllGetActivationFactory(class: *mut std::ffi::c_vo
     ctxcb::install();
     json::extend();
     pin_windowing_core();
+    uriescape::hook();
     let fac = match com::hstring_to_string(class).as_str() {
         "Windows.ApplicationModel.Core.CoreApplication" => coreapp::factory(class),
         "Windows.Globalization.Language" => glob::factory(class),
@@ -111,6 +120,7 @@ pub unsafe extern "system" fn DllGetActivationFactory(class: *mut std::ffi::c_vo
         "Windows.Storage.StorageFile" => storage::factory(class),
         "Windows.Storage.FileIO" => storage::fileio_factory(),
         "Windows.Storage.Streams.DataWriter" => datawriter::factory(),
+        "Windows.Foundation.Deferral" => deferral::factory(),
         "Windows.ApplicationModel.DesignMode" => designmode::factory(class),
         "Windows.Management.Deployment.PackageManager" => pkgmgr::factory(class),
         n if n.starts_with("Windows.ApplicationModel.DataTransfer.DragDrop.Core.") => dragdrop::factory(n),

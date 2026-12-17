@@ -137,3 +137,6 @@ Windows Registry Editor Version 5.00
 
 [HKEY_LOCAL_MACHINE\Software\Microsoft\WindowsRuntime\ActivatableClassId\Windows.Storage.Streams.DataWriter]
 "DllPath"="C:\\windows\\system32\\amshim.dll"
+
+[HKEY_LOCAL_MACHINE\Software\Microsoft\WindowsRuntime\ActivatableClassId\Windows.Foundation.Deferral]
+"DllPath"="C:\\windows\\system32\\amshim.dll"

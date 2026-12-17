@@ -50,6 +50,11 @@ extern "system" {
     fn SetWindowsHookExW(id: i32, f: unsafe extern "system" fn(i32, usize, isize) -> isize, m: *mut c_void, tid: u32) -> *mut c_void;
     fn CallNextHookEx(h: *mut c_void, code: i32, w: usize, l: isize) -> isize;
     fn IsIconic(h: usize) -> i32;
+    fn IsZoomed(h: usize) -> i32;
+    fn GetWindowRect(h: usize, r: *mut [i32; 4]) -> i32;
+    fn SetWindowPos(h: usize, after: usize, x: i32, y: i32, cx: i32, cy: i32, f: u32) -> i32;
+    fn GetSystemMetrics(i: i32) -> i32;
+    fn GetCursorPos(p: *mut [i32; 2]) -> i32;
     fn PostMessageW(h: usize, msg: u32, w: usize, l: isize) -> i32;
 }
 #[link(name = "kernel32")]
@@ -58,6 +63,23 @@ extern "system" { fn GetCurrentThreadId() -> u32; }
 static MINIMIZED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 static WOKEN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 const WOKEN_MARK: isize = -1;
+
+// The desktop sizes a maximised window (the top bar stays free). When the window is maximised again after it was minimised or
+// hidden, the desktop says nothing, and Wine takes the whole screen plus the frame: the bottom edge ends up off the screen.
+// So the place is remembered before and put back after: (window, rectangle, screen size).
+static MAXIMISED: std::sync::Mutex<Option<(usize, [i32; 4], [i32; 2])>> = std::sync::Mutex::new(None);
+const PLACE_MARK: isize = -0x5647;
+unsafe fn screen() -> [i32; 2] { [GetSystemMetrics(0), GetSystemMetrics(1)] }
+unsafe fn remember_place(h: usize) {
+    let mut r = [0; 4];
+    if IsZoomed(h) != 0 && IsIconic(h) == 0 && GetWindowRect(h, &mut r) != 0 { *MAXIMISED.lock().unwrap() = Some((h, r, screen())); }
+}
+unsafe fn put_back(h: usize) {
+    let Some((saved, r, scr)) = MAXIMISED.lock().unwrap().take() else { return };
+    let mut now = [0; 4];
+    if saved != h || scr != screen() || IsZoomed(h) == 0 || IsIconic(h) != 0 || GetWindowRect(h, &mut now) == 0 || now == r { return; }
+    SetWindowPos(h, 0, r[0], r[1], r[2] - r[0], r[3] - r[1], 0x214);
+}
 
 unsafe fn hook_minimize() {
     static THREADS: std::sync::Mutex<Vec<u32>> = std::sync::Mutex::new(Vec::new());
@@ -71,6 +93,9 @@ unsafe fn hook_minimize() {
 
 unsafe extern "system" fn minimize_cbt(code: i32, w: usize, l: isize) -> isize {
     use std::sync::atomic::Ordering::Relaxed;
+    if code == 1 {
+        if matches!(l & 0xffff, 3 | 9 | 10) { PostMessageW(w, 0, IsIconic(w) as usize, PLACE_MARK); } else { remember_place(w); }
+    }
     match code {
         1 if matches!(l, 2 | 6 | 7 | 11) => MINIMIZED.store(w, Relaxed),
         8 if w & 0xfff0 == 0xf120 && l == 0 => {
@@ -86,13 +111,29 @@ unsafe extern "system" fn minimize_cbt(code: i32, w: usize, l: isize) -> isize {
 unsafe extern "system" fn minimize_wake(code: i32, w: usize, l: isize) -> isize {
     use std::sync::atomic::Ordering::Relaxed;
     if code == 0 && w == 1 {
-        let m = &*(l as *const [usize; 2]);
+        let m = &*(l as *const [usize; 4]);
+        if m[1] as u32 == 0 && m[3] as isize == PLACE_MARK {
+            put_back(m[0]);
+            if m[2] != 0 { *UNSURE.lock().unwrap() = Some(cursor()); }
+        }
         if m[1] as u32 == 0x50 && m[0] != 0 && MINIMIZED.compare_exchange(m[0], 0, Relaxed, Relaxed).is_ok() && IsIconic(m[0]) != 0 {
             WOKEN.store(m[0], Relaxed);
             PostMessageW(m[0], 0x112, 0xf120, WOKEN_MARK);
         }
     }
     CallNextHookEx(std::ptr::null_mut(), code, w, l)
+}
+
+// When a minimised window comes back, Wine works out the pointer's place with the minimised window's size and is wrong until the
+// mouse moves: a click on "minimise" closed the app. The right place is not known here, so clicks before the first move are dropped.
+static UNSURE: std::sync::Mutex<Option<[i32; 2]>> = std::sync::Mutex::new(None);
+unsafe fn cursor() -> [i32; 2] { let mut p = [0; 2]; GetCursorPos(&mut p); p }
+pub unsafe fn drop_click(msg: u32) -> bool {
+    if !matches!(msg, 0xa0..=0xad | 0x200..=0x20d) { return false; }
+    let mut u = UNSURE.lock().unwrap();
+    if u.is_none() { return false; }
+    if *u != Some(cursor()) { *u = None; return false; }
+    !matches!(msg, 0xa0 | 0x200 | 0x20a)
 }
 
 #[export_name = "OpenThemeData"]

@@ -34,3 +34,7 @@ stubs/inspps/winrtps.h
 stubs/inspps/winrtps_p.c
 stubs/inspps/winrtps_i.c
 stubs/inspps/dlldata.c
+
+linux/*.exe
+linux/*.so
+linux/.start.lock
