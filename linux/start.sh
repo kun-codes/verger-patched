@@ -29,6 +29,9 @@ crash_logged() { grep -aqm1 '^wine: Unhandled ' "$V/logs/last-run.log" 2>/dev/nu
 # that worked and in none that stalled. (The audio process's "ASL logging to file" is no such sign: a start within ten
 # seconds of a normal close takes over the old audio process, and the line is missing.)
 came_up() { grep -aqm1 'AMP\.UI\.Views\.VideoPlaybackPage' "$V/logs/last-run.log" 2>/dev/null; }
+# That line is one of Wine's "err" lines. With a WINEDEBUG of your own that leaves them out, the log cannot say whether a
+# start came up, and a log without it is not taken for a start that failed.
+err_on() { grep -aqm1 '^[0-9a-f]*:err:' "$V/logs/last-run.log" 2>/dev/null; }
 ended() { for _ in $(seq "$1"); do [ -n "$(running AppleMusic.exe)" ] || return 0; sleep 0.5; done; return 1; }
 quit_all() { : >"$H/.stopped"; "$V/env.sh" wineserver -k 8>&- 9>&-; ended 20; }
 stopped_at() { stat -c %Y "$H/.stopped" 2>/dev/null || echo 0; }   # when this script last stopped the app
@@ -50,7 +53,7 @@ keep_log() {   # $1: the reason, or nothing: taken from the log
     if [ -z "$why" ]; then
       if crash_logged; then why=crash
       elif grep -aqm1 'RtlpWaitForCriticalSection .* wait timed out' "$log"; then why=lock
-      elif ! came_up; then why=no-start
+      elif err_on && ! came_up; then why=no-start
       else exit 0; fi
     fi
     dst="$k/$(date -r "$log" +%Y-%m-%d_%H%M%S)-$why"; while [ -e "$dst.log" ]; do dst="$dst+"; done; dst="$dst.log"
@@ -129,6 +132,9 @@ if [ -z "$(running AppleMusic.exe)" ] && { [ -z "$(running AMPLibraryAgent)" ] |
 fi
 
 keep_log >/dev/null   # of the start before this one, which apple-music.sh now moves away
+# The mark "this log is kept" holds for the log that is there now. On a file system without birth times a later log can get
+# the same number, and would then not be kept.
+rm -f "$V/logs/kept/.last"
 began=$(date +%s)
 # apple-music.sh writes logs/last-run.log; without the redirect a second copy goes to the system journal.
 "$V/apple-music.sh" >/dev/null 2>&1 9>&- &
@@ -170,7 +176,8 @@ sleep 1
 # Ended by a crash: start it again, as the app's own message asks ("You'll need to reopen Apple Music"). A crash is: the
 # audio process had crashed (the log holds a crash and that process is gone), or the window process ended in a fault (the
 # crash stands at the end of the log). Not after a stop from this script, not after less than a minute, and not more than
-# twice in ten minutes, so that a crash that comes back does not go round for ever.
+# twice in ten minutes, so that a crash that comes back does not go round for ever. (A fault while the app closes after a
+# normal close would count as a crash too; none was seen.)
 by_fault() { tail -n 60 "$V/logs/last-run.log" 2>/dev/null | grep -aq '^wine: Unhandled '; }
 if crash_logged && { [ -z "$agent" ] || by_fault; } && [ "$(stopped_at)" -le "$began" ] && [ $(( $(date +%s) - began )) -ge 60 ]; then
   now=$(date +%s); recent=$(awk -v t=$((now - 600)) '$1 >= t' "$H/.reopened" 2>/dev/null)
@@ -179,6 +186,7 @@ if crash_logged && { [ -z "$agent" ] || by_fault; } && [ "$(stopped_at)" -le "$b
     note "It had crashed. Starting it again."
     unset VERGER_RETRIED; exec "$H/$(basename "$0")"
   fi
+  keep_log crash >/dev/null
   note "It crashed again. Not started again: its logs are in logs/kept."
 fi
 exit 0

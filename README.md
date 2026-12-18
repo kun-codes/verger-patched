@@ -118,7 +118,7 @@ linux/start.sh              # start, or recover a copy that hangs
 linux/start.sh --quit       # stop everything
 ```
 
-`./apple-music.sh` starts the app directly: without the check for an old copy and without two settings of `linux/start.sh`, so it can freeze while minimised (NVIDIA) and be blurry (libwayland older than 1.23).
+`./apple-music.sh` starts the app directly: without the check for an old copy and without two settings of `linux/start.sh`, so it can freeze while minimised (NVIDIA) and be blurry (libwayland older than 1.23). It also does not start the app again after a crash, repeat a stalled start or copy logs to `logs/kept/`: only the launcher and `linux/start.sh` do.
 
 ## Sound quality
 
