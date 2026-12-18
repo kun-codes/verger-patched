@@ -33,6 +33,8 @@ Causes and repairs, one by one: [CHANGES.md](CHANGES.md). Most of the work is Ve
 
 ## Status
 
+Actively maintained: I use this app on Ubuntu for lossless hi-fi listening, so I keep fixing the bugs I run into and updating this repository.
+
 Tested on one computer: Ubuntu 24.04, GNOME 46 on Wayland, 150 % scaling, NVIDIA RTX 5090, app version 1.1792.39942.0. Listened to through a Topping DX5 II (DAC and headphone amplifier) with Focal Clear MG Pro headphones. Reports from other systems are welcome in the [issues](https://github.com/naholav/verger-patched/issues).
 
 Verger lists as working, and this fork does not change: sign-in, library, private playlists, search, radio, lyrics, queue, right-click menus, drag and drop, seeking, media keys and the desktop media controls (MPRIS, needs python-gobject), volume, settings and non-Latin titles. Not every one of them was tried again here.
