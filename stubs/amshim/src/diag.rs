@@ -8,6 +8,7 @@ extern "system" {
     fn GetModuleHandleExW(flags: u32, addr: *const c_void, out: *mut *mut c_void) -> i32;
     fn GetModuleFileNameW(m: *mut c_void, buf: *mut u16, n: u32) -> u32;
     fn OutputDebugStringA(s: *const u8);
+    fn GetTickCount64() -> u64;
     fn LoadLibraryW(name: *const u16) -> *mut c_void;
     fn VirtualProtect(a: *mut c_void, n: usize, prot: u32, old: *mut u32) -> i32;
     fn GetProcAddress(m: *mut c_void, name: *const u8) -> *mut c_void;
@@ -32,7 +33,8 @@ pub fn module_name(a: *const ()) -> String { let (m, rva) = module_of(a as *cons
 fn module_of(a: *const c_void) -> (String, usize) {
     unsafe {
         let mut m = std::ptr::null_mut();
-        if GetModuleHandleExW(4 | 2, a, &mut m) == 0 { return ("?".into(), a as usize); }
+        // for an address in the first 64 KiB, where nothing is loaded, Wine answers with the program itself
+        if (a as usize) < 0x10000 || GetModuleHandleExW(4 | 2, a, &mut m) == 0 { return ("?".into(), a as usize); }
         let mut b = [0u16; 260];
         let n = GetModuleFileNameW(m, b.as_mut_ptr(), 260) as usize;
         let full = String::from_utf16_lossy(&b[..n]);
@@ -40,9 +42,39 @@ fn module_of(a: *const c_void) -> (String, usize) {
     }
 }
 
+// Access violation, illegal instruction, division by zero, heap corruption, stack buffer overrun, fail fast: what ends a process.
+fn fatal(code: u32) -> bool { matches!(code, 0xc0000005 | 0xc000001d | 0xc0000094 | 0xc0000374 | 0xc0000409 | 0xc0000602) }
+
+// Without AMSHIM_TRACE a fault at one address is written once, and six different ones at most in ten minutes: a fault that
+// the app catches again and again must not fill the log, nor use up the records before the fault that ends the process.
+fn record_allowed(now: u64, addr: usize) -> bool {
+    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
+    const NONE: AtomicUsize = AtomicUsize::new(0);
+    static SEEN: [AtomicUsize; 6] = [NONE; 6];
+    static SINCE: AtomicU64 = AtomicU64::new(0);
+    static N: AtomicUsize = AtomicUsize::new(0);
+    if now.saturating_sub(SINCE.load(Relaxed)) >= 600_000 { SINCE.store(now, Relaxed); N.store(0, Relaxed); }
+    if SEEN[..N.load(Relaxed).min(6)].iter().any(|s| s.load(Relaxed) == addr) { return false; }
+    let i = N.fetch_add(1, Relaxed);
+    if i >= 6 { return false; }
+    SEEN[i].store(addr, Relaxed);
+    true
+}
+
+// A fault inside the handler (a broken heap, for example) must not come back into it for ever.
+thread_local! { static IN_HANDLER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }
+struct Busy;
+impl Drop for Busy { fn drop(&mut self) { IN_HANDLER.with(|b| b.set(false)); } }
+
+// With AMSHIM_TRACE every exception of the kinds below is written. Without it only the fatal ones, with the module and
+// offset of the fault and the return addresses on the stack: a crash on a user's desktop then leaves its place in
+// logs/last-run.log (16 and 18 December: the audio process crashed three times and nothing said where).
 unsafe extern "system" fn handler(p: *mut Ptrs) -> i32 {
     let r = &*(*p).rec;
-    if !matches!(r.code, 0xe06d7363 | 0xc0000602 | 0xc0000005 | 0xc0000409 | 0x80000100 | 0xc06d007e | 0xc06d007f | 0xe0434e49 | 0xe0464645) { return 0; }
+    if !fatal(r.code) && !matches!(r.code, 0xe06d7363 | 0x80000100 | 0xc06d007e | 0xc06d007f | 0xe0434e49 | 0xe0464645) { return 0; }
+    if IN_HANDLER.with(|b| b.replace(true)) { return 0; }
+    let _busy = Busy;
+    if !tracing() && !(fatal(r.code) && record_allowed(GetTickCount64(), r.addr as usize)) { return 0; }
     let mut s = String::new();
     let mut stack: Vec<String> = Vec::new();
     let _ = write!(s, "AMSHIM exception {:08x} at {:?} ({})", r.code, r.addr, module_name(r.addr as *const ()));
@@ -68,7 +100,10 @@ unsafe extern "system" fn handler(p: *mut Ptrs) -> i32 {
     if r.code == 0xe0434e49 || r.code == 0xe0464645 {
         let _ = write!(s, " params {:x?}", &r.info[..(r.n as usize).min(15)]);
     }
-    if r.code == 0xc0000005 && !(*p).ctx.is_null() {
+    if r.code == 0xc0000005 && r.n >= 2 {
+        let _ = write!(s, " {} of {:#x}", match r.info[0] { 0 => "read", 1 => "write", 8 => "execute", _ => "access" }, r.info[1]);
+    }
+    if fatal(r.code) && !(*p).ctx.is_null() {
         let c = (*p).ctx as *const u8;
         let rsp = *(c.add(0x98) as *const *const usize);
         let rbx = *(c.add(0x90) as *const usize);
@@ -101,10 +136,13 @@ unsafe fn peek(a: usize, n: usize) -> Vec<usize> {
     v
 }
 
+fn tracing() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("AMSHIM_TRACE").is_some())
+}
+
 pub fn init() {
-    if std::env::var_os("AMSHIM_TRACE").is_some() {
-        unsafe { AddVectoredExceptionHandler(1, handler) };
-    }
+    unsafe { AddVectoredExceptionHandler(1, handler) };
     if std::env::var_os("AMSHIM_WATCHDOG").is_some() { std::thread::spawn(watchdog); }
 }
 

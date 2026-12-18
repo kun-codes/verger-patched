@@ -281,7 +281,7 @@ pub(crate) mod persist {
         MAPS.lock().unwrap().push((path.to_string(), map as usize));
         let Some(text) = file().and_then(|f| std::fs::read_to_string(f).ok()) else { return };
         LOADING.with(|l| l.set(true));
-        for (_, k, t, v) in crate::settingsfile::parse(&text).into_iter().filter(|e| e.0 == path) {
+        for (_, k, t, v) in crate::settingsfile::shown(crate::settingsfile::parse(&text)).into_iter().filter(|e| e.0 == path) {
             let value = decode(t, &v);
             if value.is_null() { continue; }
             let mut replaced = 0u8;

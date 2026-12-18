@@ -2,6 +2,9 @@
 # Starts the app with the settings a Linux desktop needs, or recovers a copy that hangs. Set up by install.sh.
 #   start.sh          start
 #   start.sh --quit   stop everything that belongs to this Wine prefix
+# It stays while the app runs: it starts once more when a start stalls, and again after a crash. Logs of both: logs/kept/.
+{   # bash reads to the closing brace before it runs anything: this script stays for hours, and would otherwise read on in a
+    # file that was replaced meanwhile
 H="$(cd "$(dirname "$0")" && pwd)"; V="$(cd "$H/.." && pwd)"
 export PATH="/usr/local/bin:/usr/bin:/bin:$PATH"   # the system's python3 runs the media-key bridge, not one from conda or similar
 LOCK="$H/.start.lock"
@@ -22,14 +25,52 @@ running() {   # the process of this folder's copy, not of another one; without d
   done
 }
 crash_logged() { grep -aqm1 '^wine: Unhandled ' "$V/logs/last-run.log" 2>/dev/null; }   # in the last start
+# Wine writes this line when the app builds the pages of its window, 2 to 3 seconds after the start: it was in every start
+# that worked and in none that stalled. (The audio process's "ASL logging to file" is no such sign: a start within ten
+# seconds of a normal close takes over the old audio process, and the line is missing.)
+came_up() { grep -aqm1 'AMP\.UI\.Views\.VideoPlaybackPage' "$V/logs/last-run.log" 2>/dev/null; }
 ended() { for _ in $(seq "$1"); do [ -n "$(running AppleMusic.exe)" ] || return 0; sleep 0.5; done; return 1; }
-quit_all() { "$V/env.sh" wineserver -k 8>&- 9>&-; ended 20; }
+quit_all() { : >"$H/.stopped"; "$V/env.sh" wineserver -k 8>&- 9>&-; ended 20; }
+stopped_at() { stat -c %Y "$H/.stopped" 2>/dev/null || echo 0; }   # when this script last stopped the app
 say_error() { zenity --error --text="$1" 2>/dev/null 9>&- || kdialog --error "$1" 2>/dev/null 9>&- || echo "$1" >&2; }
-window() { timeout 15 "$V/env.sh" wine "$H/alive.exe" >/dev/null 2>&1 9>&-; }   # 0: answers, 1: there is none, else: hangs
+note() { notify-send -a "Apple Music (Verger)" "Apple Music" "$1" >/dev/null 2>&1 9>&- || true; }
+# 0: the window answers, 1: there is none, else: it hangs. With "shown" only a window that the app has put on the screen counts.
+window() { timeout 15 "$V/env.sh" wine "$H/alive.exe" "$@" >/dev/null 2>&1 9>&-; }
+
+# apple-music.sh keeps the logs of the last two starts only, so the log of a crash was gone after two clicks. The log of a
+# start that crashed, waited for a lock or never came up is copied to logs/kept/ (prints the copy's path); the newest ten stay.
+# Like every log of the app it can name the account: look through it before you share it.
+keep_log() {   # $1: the reason, or nothing: taken from the log
+  local log="$V/logs/last-run.log" k="$V/logs/kept"
+  [ -s "$log" ] && mkdir -p "$k" || return 0
+  ( flock -w 5 7 || exit 0   # a start and a "Force quit" at the same moment keep it once
+    why="${1:-}"
+    id=$(stat -c %i.%W "$log" 2>/dev/null) || exit 0
+    [ "$(cat "$k/.last" 2>/dev/null)" != "$id" ] || exit 0   # this log is there already
+    if [ -z "$why" ]; then
+      if crash_logged; then why=crash
+      elif grep -aqm1 'RtlpWaitForCriticalSection .* wait timed out' "$log"; then why=lock
+      elif ! came_up; then why=no-start
+      else exit 0; fi
+    fi
+    dst="$k/$(date -r "$log" +%Y-%m-%d_%H%M%S)-$why"; while [ -e "$dst.log" ]; do dst="$dst+"; done; dst="$dst.log"
+    if [ "$(stat -c %s "$log")" -le 30000000 ]; then cp "$log" "$dst"
+    else { head -c 5000000 "$log"; printf '\n[... the middle of the log is left out ...]\n'; tail -c 20000000 "$log"; } >"$dst"; fi
+    echo "$id" >"$k/.last"
+    ls -1t "$k"/*.log 2>/dev/null | tail -n +11 | while IFS= read -r f; do rm -f "$f" "${f%.log}.stacks.txt"; done
+    echo "$dst"
+  ) 7>>"$k/.lock" 8>&- 9>&-
+}
+# Next to a kept log ($1): where every thread of the app stands, as module+offset. Only while the app still runs.
+stacks_to() {
+  [ -n "${1:-}" ] && [ -f "$H/stacks.exe" ] && [ -n "$(running AppleMusic.exe)" ] || return 0
+  WINEDEBUG=-all timeout 12 "$V/env.sh" wine "$H/stacks.exe" AppleMusic.exe AMPLibraryAgent.exe >"${1%.log}.stacks.txt" 2>/dev/null 8>&- 9>&-
+}
 
 if [ "${1:-}" = "--quit" ]; then
   # A start in progress holds the lock and has no app process yet: go on until none was in progress.
   exec 8>>"$LOCK"
+  log=$(keep_log); case "$log" in *-no-start*.log) stacks_to "$log";; esac   # a start that never came up: say where it waits
   for _ in $(seq 40); do
     flock -n 8 && idle=1 || idle=0
     quit_all; r=$?
@@ -76,6 +117,7 @@ if [ -n "$pid" ]; then
       while kill -0 $z 2>/dev/null; do [ -n "$(running AppleMusic.exe)" ] || { kill $z; exit 0; }; sleep 0.5; done
       wait $z || exit 0
     fi
+    if [ -n "$crashed" ]; then keep_log crash >/dev/null; elif [ $w != 0 ]; then stacks_to "$(keep_log hang)"; fi
     quit_all || { say_error "The old Apple Music process did not stop."; exit 1; }
   fi
 fi
@@ -86,10 +128,58 @@ if [ -z "$(running AppleMusic.exe)" ] && { [ -z "$(running AMPLibraryAgent)" ] |
   quit_all >/dev/null 2>&1; timeout 10 "$V/env.sh" wineserver -w >/dev/null 2>&1 9>&-
 fi
 
+keep_log >/dev/null   # of the start before this one, which apple-music.sh now moves away
+began=$(date +%s)
+# apple-music.sh writes logs/last-run.log; without the redirect a second copy goes to the system journal.
+"$V/apple-music.sh" >/dev/null 2>&1 9>&- &
+session=$!
 # Keeps the lock until the new process is visible to the check above, or until this start has ended without one.
 ( for _ in $(seq 120); do
-    [ -z "$(running AppleMusic.exe)" ] && kill -0 $$ 2>/dev/null || break
+    [ -z "$(running AppleMusic.exe)" ] && kill -0 $session 2>/dev/null || break
     sleep 0.5
   done ) >/dev/null 2>&1 &
-# apple-music.sh writes logs/last-run.log; without the redirect a second copy goes to the system journal.
-exec "$V/apple-music.sh" >/dev/null 2>&1 9>&-
+exec 9>&-
+
+# This script stays while the app runs, for two things that have happened: a start that stalls before the window works (the
+# only way out was "Force quit" and a second try), and a crash, after which the app only says that it has to be reopened.
+pid=
+for _ in $(seq 240); do
+  pid=$(running AppleMusic.exe); [ -z "$pid" ] && kill -0 $session 2>/dev/null || break
+  sleep 0.5
+done
+[ -n "$pid" ] || exit 0
+# A start that works writes its line (see came_up) after 2 to 3 seconds; a WINEDEBUG of your own without "err" leaves it
+# out. One that has not written it after 20 seconds and has no window on the screen that answers, in two probes, is
+# stalled: keep its log and where its threads wait, stop it, and start once more. That takes 25 to 55 seconds.
+# A start whose window is there and answers is left alone, whatever it shows.
+for _ in $(seq 40); do came_up && break; kill -0 "$pid" 2>/dev/null || break; sleep 0.5; done
+if [ -z "${VERGER_RETRIED:-}" ] && ! came_up && kill -0 "$pid" 2>/dev/null; then
+  window shown || { sleep 5; came_up || window shown; } || {
+    if kill -0 "$pid" 2>/dev/null && [ "$(stopped_at)" -le "$began" ]; then
+      note "The start stalled. Trying once more."
+      stacks_to "$(keep_log stall)"
+      quit_all
+      VERGER_RETRIED=1 exec "$H/$(basename "$0")"
+    fi
+  }
+fi
+# Until the app's process has ended. (tail looks once a second and starts nothing; the loop is for a tail without --pid.)
+tail --pid="$pid" -f /dev/null 2>/dev/null; while kill -0 "$pid" 2>/dev/null; do sleep 2; done
+agent=$(running AMPLibraryAgent)   # after a normal close the audio process goes on for about ten seconds
+sleep 1
+# Ended by a crash: start it again, as the app's own message asks ("You'll need to reopen Apple Music"). A crash is: the
+# audio process had crashed (the log holds a crash and that process is gone), or the window process ended in a fault (the
+# crash stands at the end of the log). Not after a stop from this script, not after less than a minute, and not more than
+# twice in ten minutes, so that a crash that comes back does not go round for ever.
+by_fault() { tail -n 60 "$V/logs/last-run.log" 2>/dev/null | grep -aq '^wine: Unhandled '; }
+if crash_logged && { [ -z "$agent" ] || by_fault; } && [ "$(stopped_at)" -le "$began" ] && [ $(( $(date +%s) - began )) -ge 60 ]; then
+  now=$(date +%s); recent=$(awk -v t=$((now - 600)) '$1 >= t' "$H/.reopened" 2>/dev/null)
+  if [ "$(printf '%s\n' $recent | grep -c .)" -lt 2 ]; then
+    printf '%s\n' $recent "$now" >"$H/.reopened"
+    note "It had crashed. Starting it again."
+    unset VERGER_RETRIED; exec "$H/$(basename "$0")"
+  fi
+  note "It crashed again. Not started again: its logs are in logs/kept."
+fi
+exit 0
+}

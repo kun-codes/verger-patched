@@ -38,12 +38,13 @@ if [ $UNDO = 1 ]; then
   "$V/env.sh" wineserver -k || true; "$V/env.sh" wineserver -w
   for f in ntdll rpcrt4; do [ ! -f "$WINEDLLS/$f.dll.orig" ] || mv -f "$WINEDLLS/$f.dll.orig" "$WINEDLLS/$f.dll"; done
   ! grep -qsF "Exec=\"$H/start.sh\"" "$ENTRY" || rm -f "$ENTRY"   # only this folder's launcher
-  rm -f "$H/libwlqueue.so" "$H/alive.exe"
+  rm -f "$H/libwlqueue.so" "$H/alive.exe" "$H/stacks.exe" "$H/.stopped" "$H/.reopened"
   echo "undone; ./apple-music.sh still starts the app"; exit
 fi
 
 echo "==> helpers"
 x86_64-w64-mingw32-gcc -O2 -s -mwindows -o "$H/alive.exe" "$H/alive.c"
+x86_64-w64-mingw32-gcc -O2 -s -o "$H/stacks.exe" "$H/stacks.c" -ldbghelp -lpsapi
 if python3 -I -c 'import ctypes; ctypes.CDLL("libwayland-client.so.0").wl_display_create_queue_with_name' 2>/dev/null; then
   rm -f "$H/libwlqueue.so"; echo "libwayland is new enough"
 else

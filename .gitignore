@@ -38,3 +38,5 @@ stubs/inspps/dlldata.c
 linux/*.exe
 linux/*.so
 linux/.start.lock
+linux/.stopped
+linux/.reopened

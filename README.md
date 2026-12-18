@@ -20,7 +20,7 @@ The Windows app runs in Wine. This is a fork of [Verger](https://github.com/Anno
 - **Freezes:** closing the app could leave a hanging copy, and then it did not open again. It could also freeze while minimised or covered, or stop taking mouse clicks after much use of the mini player.
 - **Music that stops:** every song left an open sound stream behind. That could stop playback until a restart, and after about 150 songs it silenced the whole computer.
 - **Crashes:** when the moving cover background or the mini player's background should appear, and two inside Wine: one during track changes, and one that could strike any program thread at random.
-- **No way back after a crash:** Wine kept the dead audio process, so a new start showed only a spinner or an error. Now the app opens and plays again.
+- **No way back after a crash:** Wine kept the dead audio process, so a new start showed only a spinner or an error. Now the app opens and plays again: when you close its "Something went wrong" message, it starts again by itself (if it had run for a minute or more, and not more than twice in ten minutes). A start that stalls is stopped and repeated once, and a stored "minimised" window no longer makes the app open without a window.
 - **Blurry picture:** the app now runs on Wine's Wayland driver and is sharp at fractional scaling, also on Ubuntu 24.04.
 - **Broken downloads:** a lost connection no longer lowers the quality of the song; the download goes on where it stopped.
 - **Leftovers on the screen:** the white line around the window, edges of scrolled lists over the title, a line where the side menu was.
@@ -50,7 +50,8 @@ Known gaps:
 - When the app changes between two lossless rates in the middle of a song, the song can stop early. Seen once, after a broken download; such downloads now go on from the same byte, so this should be rare.
 - Memory use grows while you listen: about 4 MB per song and 3 MB each time the mini player is opened. Closing the app frees it.
 - The crash inside Wine during a track change was seen once. The patch removes the failure that ended the app, but what sets it off is not known.
-- The audio process crashed once after two quick presses of "Previous", and the cause is not known. It did not happen again in 45 rounds of quick double presses. If it does, the app says "Something went wrong", perhaps behind its own window: open the app again from the menu, and the old copy is replaced.
+- The audio process crashed once after two quick presses of "Previous", and the cause is not known. It did not happen again in 45 rounds of quick double presses. It crashed again in normal use on 18 December, very likely twice, and the cause is again not known. When it happens, the app says "Something went wrong", perhaps behind its own window: press "Quit" and the app starts again, or open it from the menu and the old copy is replaced. From now on the place of such a crash is in the log, and the log is kept (see [Usage](#usage)).
+- A start stalled twice in a row on 18 December, right after such a crash: no working window, until "Force quit" and another try. The cause is not known, and it did not happen again in about 70 test starts. The start script now notices a start that has no window on the screen after half a minute to a minute, records where the app's threads stand, and starts once more. A start whose window is there and answers is left alone, whatever it shows.
 - A jump within a song was once followed by 23 seconds of silence, until the download request ran into its time limit. Once, after a restart that followed a crash, the first songs were skipped without sound. Neither cause is known.
 
 ## Install
@@ -146,7 +147,7 @@ While music plays, the top bar shows what the app is decoding: `ALAC 24/88.2` fo
 
 The first 4 to 5 seconds of the first song after a start are AAC, then the app changes to lossless. After a change of song the display can show the old format for up to 3 seconds. Radio is always AAC; it shows no warning.
 
-Logs go to `logs/` and include account traces: read them before sharing. They grow by about 20 MB per hour of playing; only the last two starts are kept. `./record-audio.sh` saves what the app plays as FLAC in `recordings/`, to check the quality in a spectrum analyzer such as Spek.
+Logs go to `logs/` and include account traces: read them before sharing. They grow by about 20 MB per hour of playing; only the last two starts are kept. The log of a start that crashed, stalled, or was replaced because its window was frozen is copied to `logs/kept/` (the newest ten stay), for a stall or a freeze with a list of where every thread stood: that is what to attach to a report, after you have read it. `./record-audio.sh` saves what the app plays as FLAC in `recordings/`, to check the quality in a spectrum analyzer such as Spek.
 
 To uninstall, run `linux/install.sh --undo` (it removes the launcher), then delete the folder. Everything else, including your Apple session, lives inside it. If you changed PipeWire, delete that file too.
 
@@ -155,6 +156,7 @@ To uninstall, run `linux/install.sh --undo` (it removes the launcher), then dele
 | Symptom | Fix |
 | --- | --- |
 | The window stays frozen | start it again and choose "Restart", or use "Force quit" in the launcher's menu |
+| Nothing appears after a start | wait a minute: a stalled start is stopped and repeated by itself, once. After that, use "Force quit" and start again |
 | Blurry picture, or everything too small or too big | close the app and run `linux/install.sh --scale PERCENT` with the scale of your monitor |
 | A song does not show the Lossless sign | see [Sound quality](#sound-quality), point 2 |
 | No sound | check that PipeWire or PulseAudio runs (`pactl info`) |
