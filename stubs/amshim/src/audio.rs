@@ -4,6 +4,12 @@
 //! has used up its 1024 files, and no program on the computer can play sound any more.
 //! So CoreAudioToolbox gets a session control of our own. It lets go of the real one when the notification is taken off and
 //! stays valid itself, because the library keeps the pointer and may look at it again.
+//!
+//! The event of a stream. At the end of a song CoreAudioToolbox closes the event handle first and releases the IAudioClient
+//! after that. Windows keeps a reference of its own to the event. Wine keeps the bare number and goes on signalling it every
+//! 10 ms until the stream is gone, and by then the number can belong to another thread: if that thread is waiting in select()
+//! for a connection, it wakes up too early, frees its buffer, and the answer of the poll is written into whatever lies there
+//! now (seen in the TLS context of a request: a crash in crypt32). So Wine gets a duplicate that lives as long as the stream.
 use crate::com::*;
 use crate::http::{c_addref, c_release, d, make, P};
 use std::ffi::c_void;
@@ -16,10 +22,21 @@ const IID_SESSION_CONTROL: Guid = Guid(0xf4b1a599, 0x7266, 0x4319, [0xa8, 0xca, 
 const IID_DEVICE_ENUMERATOR: Guid = Guid(0xa95664d2, 0x9614, 0x4f35, [0xa7, 0x46, 0xde, 0x8d, 0xb6, 0x36, 0x17, 0xe6]);
 const AUDCLNT_E_NOT_INITIALIZED: Hr = 0x8889_0001u32 as i32;
 const T_SESSION: u32 = 120;
+const RELEASE: usize = 2;
+const SET_EVENT_HANDLE: usize = 13;
 const GET_SERVICE: usize = 14;
 
 type GetServiceFn = unsafe extern "system" fn(*mut Obj, *const Guid, *mut *mut Obj) -> Hr;
+type ReleaseFn = unsafe extern "system" fn(*mut Obj) -> u32;
+type SetEventFn = unsafe extern "system" fn(*mut Obj, *mut c_void) -> Hr;
 static REAL_GET_SERVICE: AtomicUsize = AtomicUsize::new(0);
+static REAL_RELEASE: AtomicUsize = AtomicUsize::new(0);
+static REAL_SET_EVENT: AtomicUsize = AtomicUsize::new(0);
+/// An audio client and our duplicate of its event. Addresses and handles come back; `number` does not.
+struct Event { client: usize, event: usize, number: usize }
+/// Newest last.
+static EVENTS: Mutex<Vec<Event>> = Mutex::new(Vec::new());
+static NEXT: AtomicUsize = AtomicUsize::new(0);
 
 #[link(name = "ntdll")]
 extern "system" { fn RtlCaptureStackBackTrace(skip: u32, n: u32, frames: *mut *mut c_void, hash: *mut u32) -> u16; }
@@ -27,9 +44,12 @@ extern "system" { fn RtlCaptureStackBackTrace(skip: u32, n: u32, frames: *mut *m
 extern "system" {
     fn GetModuleHandleW(n: *const u16) -> *mut c_void;
     fn GetModuleHandleExW(flags: u32, a: *const c_void, out: *mut *mut c_void) -> i32;
+    fn GetCurrentProcess() -> *mut c_void;
+    fn DuplicateHandle(sp: *mut c_void, h: *mut c_void, tp: *mut c_void, out: *mut *mut c_void, access: u32, inherit: i32, opts: u32) -> i32;
+    fn CloseHandle(h: *mut c_void) -> i32;
 }
 
-/// Called with every device enumerator the process makes: puts `get_service` into the table all audio clients share.
+/// Called with every device enumerator the process makes: puts our functions into the table all audio clients share.
 pub unsafe fn watch(e: *mut Obj) {
     if REAL_GET_SERVICE.load(Ordering::Acquire) != 0 { return; }
     let e = P(qi(e, &IID_DEVICE_ENUMERATOR));
@@ -43,8 +63,40 @@ pub unsafe fn watch(e: *mut Obj) {
     let client = P(client);
     let real = *(*client.0).vtbl.add(GET_SERVICE) as usize;
     if REAL_GET_SERVICE.compare_exchange(0, real, Ordering::AcqRel, Ordering::Acquire).is_ok() {
+        let table = (*client.0).vtbl;
+        REAL_RELEASE.store(*table.add(RELEASE) as usize, Ordering::Release);
+        REAL_SET_EVENT.store(*table.add(SET_EVENT_HANDLE) as usize, Ordering::Release);
+        patch_vtbl(client.0, RELEASE, release_client as *const ());
+        patch_vtbl(client.0, SET_EVENT_HANDLE, set_event_handle as *const ());
         patch_vtbl(client.0, GET_SERVICE, get_service as *const ());
     }
+}
+
+unsafe extern "system" fn set_event_handle(client: *mut Obj, event: *mut c_void) -> Hr {
+    let real: SetEventFn = std::mem::transmute(REAL_SET_EVENT.load(Ordering::Acquire));
+    let (me, mut own) = (GetCurrentProcess(), std::ptr::null_mut());
+    if event.is_null() || DuplicateHandle(me, event, me, &mut own, 0, 0, 2) == 0 { return real(client, event); }
+    let hr = real(client, own);
+    if hr < 0 { CloseHandle(own); return hr; }
+    let e = Event { client: client as usize, event: own as usize, number: NEXT.fetch_add(1, Ordering::Relaxed) };
+    EVENTS.lock().unwrap_or_else(|e| e.into_inner()).push(e);
+    hr
+}
+/// With the last reference the stream and its timer are gone, and the event can go too. Its entry is looked up before that,
+/// while the address still belongs to this client: as soon as Wine has freed it, another thread can get a new client there.
+/// Only the thread that takes the entry out of the list closes the handle. The lock is not held during Wine's Release, which
+/// waits for the timer and for the sound server.
+unsafe extern "system" fn release_client(client: *mut Obj) -> u32 {
+    let real: ReleaseFn = std::mem::transmute(REAL_RELEASE.load(Ordering::Acquire));
+    let entry = EVENTS.lock().unwrap_or_else(|e| e.into_inner()).iter().rev().find(|e| e.client == client as usize).map(|e| e.number);
+    let left = real(client);
+    if let (0, Some(number)) = (left, entry) {
+        let mut l = EVENTS.lock().unwrap_or_else(|e| e.into_inner());
+        let mine = l.iter().position(|e| e.number == number).map(|i| l.remove(i));
+        drop(l);
+        if let Some(e) = mine { CloseHandle(e.event as *mut c_void); }
+    }
+    left
 }
 
 unsafe fn called_by_core_audio() -> bool {
