@@ -1,4 +1,5 @@
 use std::ffi::c_void;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
 
 #[link(name = "kernel32")]
@@ -14,17 +15,31 @@ extern "system" {
 type FindEx = unsafe extern "system" fn(*mut c_void, *const u16, *const u16, u16) -> *mut c_void;
 type Load = unsafe extern "system" fn(*mut c_void, *mut c_void) -> *mut c_void;
 
-unsafe fn real<F: Copy>(name: &[u8]) -> F {
+// Wine loads a menu while it holds its window lock, and LoadMenuW comes through here. Asking for a module handle takes the loader lock,
+// and a thread that ends holds that one while it waits for the window lock: the app hung for good. So the addresses are looked up once,
+// when the DLL is loaded. (Only a resource that its module lacks still leads to the loader: satellite() looks for a MUI file, once per module.)
+static FIND: AtomicUsize = AtomicUsize::new(0);
+static LOAD: AtomicUsize = AtomicUsize::new(0);
+
+pub fn init() {
     let kb: Vec<u16> = "kernelbase.dll\0".encode_utf16().collect();
-    let f = GetProcAddress(GetModuleHandleW(kb.as_ptr()), name.as_ptr());
-    std::mem::transmute_copy(&f)
+    unsafe {
+        let m = GetModuleHandleW(kb.as_ptr());
+        FIND.store(GetProcAddress(m, b"FindResourceExW\0".as_ptr()) as usize, Ordering::Release);
+        LOAD.store(GetProcAddress(m, b"LoadResource\0".as_ptr()) as usize, Ordering::Release);
+    }
+}
+
+unsafe fn real<F: Copy>(f: &AtomicUsize) -> F {
+    if f.load(Ordering::Acquire) == 0 { init(); }
+    std::mem::transmute_copy(&f.load(Ordering::Acquire))
 }
 
 static SATELLITES: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
 
 unsafe fn satellite(m: *mut c_void) -> *mut c_void {
     if let Some(&(_, s)) = SATELLITES.lock().unwrap().iter().find(|e| e.0 == m as usize) { return s as *mut c_void; }
-    let find: FindEx = real(b"FindResourceExW\0");
+    let find: FindEx = real(&FIND);
     let mui: Vec<u16> = "MUI\0".encode_utf16().collect();
     let mut s = std::ptr::null_mut();
     if !find(m, mui.as_ptr(), 1 as *const u16, 0).is_null() {
@@ -45,7 +60,7 @@ unsafe fn satellite(m: *mut c_void) -> *mut c_void {
 
 #[export_name = "FindResourceExW"]
 pub unsafe extern "system" fn find_resource_ex(m: *mut c_void, ty: *const u16, name: *const u16, lang: u16) -> *mut c_void {
-    let find: FindEx = real(b"FindResourceExW\0");
+    let find: FindEx = real(&FIND);
     let r = find(m, ty, name, lang);
     if !r.is_null() || m.is_null() { return r; }
     let s = satellite(m);
@@ -59,7 +74,7 @@ pub unsafe extern "system" fn find_resource(m: *mut c_void, name: *const u16, ty
 
 #[export_name = "LoadResource"]
 pub unsafe extern "system" fn load_resource(m: *mut c_void, h: *mut c_void) -> *mut c_void {
-    let load: Load = real(b"LoadResource\0");
+    let load: Load = real(&LOAD);
     if !h.is_null() {
         let mut info = [0usize; 6];
         if VirtualQuery(h, &mut info, std::mem::size_of_val(&info)) != 0 {

@@ -53,7 +53,9 @@ Known gaps:
 - Memory use grows while you listen: about 4 MB per song and 3 MB each time the mini player is opened. Closing the app frees it.
 - The crash inside Wine during a track change was seen once. The patch removes the failure that ended the app. What set it off was probably the stray signal described in the next point.
 - The audio process crashed at a change of song, at the same place on 17 and on 18 December. The cause was found on 19 December: Wine went on signalling an event that Apple's audio library had closed, and the signal hit a thread that was opening a connection. It is repaired (see [CHANGES.md](CHANGES.md)) and no longer happens in a test that crashed in 5 of 12 runs before, but the repair is new in daily use. If the app still says "Something went wrong", perhaps behind its own window, press "Quit" and it starts again. The log of such a crash is kept (see [Usage](#usage)).
-- A start stalled twice in a row on 18 December, right after such a crash: no working window, until "Force quit" and another try. The cause is not known, and it did not happen again in about 70 test starts. The start script now notices a start that has no window on the screen after half a minute to a minute, records where the app's threads stand, and starts once more. A start whose window is there and answers is left alone, whatever it shows.
+- Sometimes a start stalled without a working window (twice on 18 December, three times in a row on 21 December), a window stopped answering after hours (20 December), or the app hung while closing. In 77 test starts on 21 December 5 had such trouble, of three kinds. Two are repaired (see [CHANGES.md](CHANGES.md)): threads that wait for each other's locks, one case inside Wine, one through this project's shim. In 46 starts after that there was no trouble (the last 36 with both repairs). These counts are too small to prove anything alone, and the two rounds are not strictly comparable: the second one ran on a busier computer, and its last 36 starts with a build that also wrote a trace. The stalls of daily use looked somewhat different from the ones in the test and could not be reproduced; the repair removes the most likely cause of those as well, but that is not proven. One more place in Wine still takes the two locks in the wrong order; whether the app ever gets there was not measured.
+- The third kind, 1 of the 77: the pages were built, but the window never answered. Its cause is not known. The start script notices it and starts again.
+- The start script notices a stalled start after half a minute to a little over a minute, records where the app's threads stand, and starts again, three starts in all; after the third it tells you to click the icon again. A window that answers is left alone, whatever it shows. `linux/hang-watch.sh`, started by the start script, writes down where the threads wait when the window stops answering later on.
 - A jump within a song was once followed by 23 seconds of silence, until the download request ran into its time limit. Once, after a restart that followed a crash, the first songs were skipped without sound. Neither cause is known.
 
 ## Install
@@ -107,7 +109,18 @@ fonts.packages = with pkgs; [ noto-fonts noto-fonts-cjk-sans ];
 linux/install.sh --scale 150     # the scale of your monitor in the desktop settings; leave it out for 100 %, or to keep the scale set before
 ```
 
-This step turns on Wine's Wayland driver, sets the scale and the window frame, patches two of Wine's files inside this folder (`ntdll.dll` and `rpcrt4.dll`) and adds "Apple Music (Verger)" to your app menu. It needs a C compiler (`gcc`) on systems with libwayland older than 1.23. Run it again after `setup.sh` has fetched a new Wine or after you change the scale. `linux/install.sh --undo` takes it back. It was tested on Ubuntu only.
+This step turns on Wine's Wayland driver, sets the scale and the window frame, patches three of Wine's files inside this folder (`ntdll.dll`, `rpcrt4.dll` and `winewayland.so`) and adds "Apple Music (Verger)" to your app menu. It needs a C compiler (`gcc`) on systems with libwayland older than 1.23. Run it again after `setup.sh` has fetched a new Wine or after you change the scale. `linux/install.sh --undo` takes it back. It was tested on Ubuntu only.
+
+### Updating
+
+Close the app and stop it completely, get the new version, and run both setup steps again. `git pull` alone changes only the scripts, not the repaired files in `prefix/` and `wine/`.
+
+```sh
+linux/start.sh --quit
+git pull
+./setup.sh               # finished steps are skipped; it needs no package file this time (other distributions: add --no-deps)
+linux/install.sh
+```
 
 ## Usage
 
@@ -149,7 +162,7 @@ While music plays, the top bar shows what the app is decoding: `ALAC 24/88.2` fo
 
 The first 4 to 5 seconds of the first song after a start are AAC, then the app changes to lossless. After a change of song the display can show the old format for up to 3 seconds. Radio is always AAC; it shows no warning.
 
-Logs go to `logs/` and include account traces: read them before sharing. They grow by about 20 MB per hour of playing; only the last two starts are kept. The log of a start that crashed, stalled, or was replaced because its window was frozen is copied to `logs/kept/` (the newest ten stay), for a stall or a freeze with a list of where every thread stood: that is what to attach to a report, after you have read it. `./record-audio.sh` saves what the app plays as FLAC in `recordings/`, to check the quality in a spectrum analyzer such as Spek.
+Logs go to `logs/` and include account traces: read them before sharing. They grow by about 20 MB per hour of playing; only the last two starts are kept. The log of a start that crashed, stalled, or was replaced because its window was frozen is copied to `logs/kept/` (the newest ten stay), for a stall or a freeze with a list of where every thread stood: that is what to attach to a report, after you have read it. When the window stops answering while the app runs, `linux/hang-watch.sh` (started by `linux/start.sh`; it only looks, every 10 seconds) writes such a list to `logs/kept/*-hung.stacks.txt`, and the log of that run next to it after the app has ended; its notes are in `logs/hang-watch.txt`. `./record-audio.sh` saves what the app plays as FLAC in `recordings/`, to check the quality in a spectrum analyzer such as Spek.
 
 To uninstall, run `linux/install.sh --undo` (it removes the launcher), then delete the folder. Everything else, including your Apple session, lives inside it. If you changed PipeWire, delete that file too.
 
@@ -158,7 +171,7 @@ To uninstall, run `linux/install.sh --undo` (it removes the launcher), then dele
 | Symptom | Fix |
 | --- | --- |
 | The window stays frozen | start it again and choose "Restart", or use "Force quit" in the launcher's menu |
-| Nothing appears after a start | wait a minute: a stalled start is stopped and repeated by itself, once. After that, use "Force quit" and start again |
+| Nothing appears after a start | wait: a stalled start is stopped and repeated by itself, three starts in all, which can take about four minutes. After that, click the icon again and choose "Restart", or use "Force quit" and start again |
 | Blurry picture, or everything too small or too big | close the app and run `linux/install.sh --scale PERCENT` with the scale of your monitor |
 | A song does not show the Lossless sign | see [Sound quality](#sound-quality), point 2 |
 | No sound | check that PipeWire or PulseAudio runs (`pactl info`) |

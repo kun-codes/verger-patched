@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
-# Second step, after ../setup.sh: sharp picture on Wayland, two patches for Wine, and a launcher in the app menu.
+# Second step, after ../setup.sh: sharp picture on Wayland, three patches for Wine, and a launcher in the app menu.
 set -euo pipefail
 H="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"; V="$(cd "$H/.." && pwd)"
-WINEDLLS="$V/wine/lib/wine/x86_64-windows"
+WINEDLLS="$V/wine/lib/wine/x86_64-windows"; WINESOS="$V/wine/lib/wine/x86_64-unix"
 ENTRY="${XDG_DATA_HOME:-$HOME/.local/share}/applications/verger-patched.desktop"
 die() { echo "error: $*" >&2; exit 1; }
 usage() {
@@ -36,7 +36,7 @@ if [ $UNDO = 1 ]; then
   reg delete 'HKCU\Control Panel\Desktop' /v LogPixels || true
   "$H/set-frame.sh" --undo
   "$V/env.sh" wineserver -k || true; "$V/env.sh" wineserver -w
-  for f in ntdll rpcrt4; do [ ! -f "$WINEDLLS/$f.dll.orig" ] || mv -f "$WINEDLLS/$f.dll.orig" "$WINEDLLS/$f.dll"; done
+  for f in "$WINEDLLS"/{ntdll,rpcrt4}.dll "$WINESOS/winewayland.so"; do [ ! -f "$f.orig" ] || mv -f "$f.orig" "$f"; done
   ! grep -qsF "Exec=\"$H/start.sh\"" "$ENTRY" || rm -f "$ENTRY"   # only this folder's launcher
   rm -f "$H/libwlqueue.so" "$H/alive.exe" "$H/stacks.exe" "$H/.stopped" "$H/.reopened"
   echo "undone; ./apple-music.sh still starts the app"; exit
@@ -55,15 +55,16 @@ fi
 
 echo "==> patches for Wine"
 "$V/env.sh" wineserver -k || true; "$V/env.sh" wineserver -w   # nothing may run on the old files
-patch() {   # patch <name> <script>; the first file stays as .orig, and a Wine fetched later by setup.sh replaces it
-  local f="$WINEDLLS/$1.dll" src="$WINEDLLS/$1.dll"
-  if python3 -I "$H/winefix/$2" "$src" "$f.new" 2>/dev/null; then cp -p "$f" "$f.orig"
-  elif [ -f "$f.orig" ] && python3 -I "$H/winefix/$2" "$f.orig" "$f.new" >/dev/null && cmp -s "$f.new" "$f"; then rm -f "$f.new"; echo "$1.dll: patched already"; return
-  else rm -f "$f.new"; echo "$1.dll: left as it is, this Wine build is not the one the patch was made for"; return; fi
+patch() {   # patch <file> <script>; the first file stays as .orig, and a Wine fetched later by setup.sh replaces it
+  local f="$1" n="$(basename "$1")"
+  if python3 -I "$H/winefix/$2" "$f" "$f.new" 2>/dev/null; then cp -p "$f" "$f.orig"
+  elif [ -f "$f.orig" ] && python3 -I "$H/winefix/$2" "$f.orig" "$f.new" >/dev/null && cmp -s "$f.new" "$f"; then rm -f "$f.new"; echo "$n: patched already"; return
+  else rm -f "$f.new"; echo "$n: left as it is, this Wine build is not the one the patch was made for"; return; fi
   chmod --reference="$f.orig" "$f.new"; mv -f "$f.new" "$f"
 }
-patch ntdll ntfix.py
-patch rpcrt4 rpcfix.py
+patch "$WINEDLLS/ntdll.dll" ntfix.py
+patch "$WINEDLLS/rpcrt4.dll" rpcfix.py
+patch "$WINESOS/winewayland.so" wlfix.py
 
 if [ -z "$SCALE" ]; then
   dpi=$("$V/env.sh" wine reg query 'HKCU\Control Panel\Desktop' /v LogPixels 2>/dev/null | tr -d '\r' | sed -n 's/.*REG_DWORD *0x//p') || true

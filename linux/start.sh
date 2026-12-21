@@ -2,7 +2,7 @@
 # Starts the app with the settings a Linux desktop needs, or recovers a copy that hangs. Set up by install.sh.
 #   start.sh          start
 #   start.sh --quit   stop everything that belongs to this Wine prefix
-# It stays while the app runs: it starts once more when a start stalls, and again after a crash. Logs of both: logs/kept/.
+# It stays while the app runs: it starts again when a start stalls (three starts in all), and after a crash. Logs: logs/kept/.
 {   # bash reads to the closing brace before it runs anything: this script stays for hours, and would otherwise read on in a
     # file that was replaced meanwhile
 H="$(cd "$(dirname "$0")" && pwd)"; V="$(cd "$H/.." && pwd)"
@@ -39,6 +39,9 @@ say_error() { zenity --error --text="$1" 2>/dev/null 9>&- || kdialog --error "$1
 note() { notify-send -a "Apple Music (Verger)" "Apple Music" "$1" >/dev/null 2>&1 9>&- || true; }
 # 0: the window answers, 1: there is none, else: it hangs. With "shown" only a window that the app has put on the screen counts.
 window() { timeout 15 "$V/env.sh" wine "$H/alive.exe" "$@" >/dev/null 2>&1 9>&-; }
+# The same for a start: no only for a missing window ($1 = shown) or one that does not answer (2, or 124: no result in 15
+# seconds). A probe that could not run says nothing about the app, and the copy is left alone.
+fine() { window "$@"; case $? in 2|124) return 1;; 1) [ "${1:-}" != shown ];; esac; }
 
 # apple-music.sh keeps the logs of the last two starts only, so the log of a crash was gone after two clicks. The log of a
 # start that crashed, waited for a lock or never came up is copied to logs/kept/ (prints the copy's path); the newest ten stay.
@@ -155,20 +158,40 @@ for _ in $(seq 240); do
 done
 [ -n "$pid" ] || exit 0
 # A start that works writes its line (see came_up) after 2 to 3 seconds; a WINEDEBUG of your own without "err" leaves it
-# out. One that has not written it after 20 seconds and has no window on the screen that answers, in two probes, is
-# stalled: keep its log and where its threads wait, stop it, and start once more. That takes 25 to 55 seconds.
+# out. A start is stalled when
+#   - it has not written that line after 20 seconds and has no window on the screen that answers, in two probes; or
+#   - it has written it, also later than that, but its window does not answer in four probes over 15 seconds or more. (On 21
+#     December the window of such a start never answered: its window thread waited inside CoreMessaging.) A window that
+#     answers once, or none (closed meanwhile), is no stall.
+# A stalled start: keep its log and where its threads wait, stop it, and start again, three starts in all. Each stalled
+# start takes about 25 to 80 seconds. After the third the copy is left as it is, and a click on the icon offers to restart it.
 # A start whose window is there and answers is left alone, whatever it shows.
 for _ in $(seq 40); do came_up && break; kill -0 "$pid" 2>/dev/null || break; sleep 0.5; done
-if [ -z "${VERGER_RETRIED:-}" ] && ! came_up && kill -0 "$pid" 2>/dev/null; then
-  window shown || { sleep 5; came_up || window shown; } || {
-    if kill -0 "$pid" 2>/dev/null && [ "$(stopped_at)" -le "$began" ]; then
-      note "The start stalled. Trying once more."
-      stacks_to "$(keep_log stall)"
-      quit_all
-      VERGER_RETRIED=1 exec "$H/$(basename "$0")"
-    fi
-  }
+tries=${VERGER_RETRIED:-0}; case "$tries" in [0-9]) ;; *) tries=0;; esac   # starts before this one that stalled
+stalled=
+if kill -0 "$pid" 2>/dev/null; then
+  came_up || fine shown || { sleep 5; came_up || fine shown; } || stalled=1
+  if [ -z "$stalled" ] && came_up; then
+    stalled=1
+    for k in 1 2 3 4; do
+      fine && { stalled=; break; }
+      [ "$k" = 4 ] || sleep 5
+    done
+  fi
 fi
+if [ -n "$stalled" ] && kill -0 "$pid" 2>/dev/null && [ "$(stopped_at)" -le "$began" ]; then
+  if [ "$tries" -lt 2 ]; then
+    note "The start stalled. Trying again ($((tries + 2)) of 3)."
+    stacks_to "$(keep_log stall)"
+    # A "Force quit" while the note was up wins: no new start. (A copy that ended by itself meanwhile is started again.)
+    [ "$(stopped_at)" -le "$began" ] || exit 0
+    quit_all
+    VERGER_RETRIED=$((tries + 1)) exec "$H/$(basename "$0")"
+  fi
+  note "The start stalled three times. Click the icon again to restart it (choose Restart if asked)."
+fi
+# Writes down where the app waits when its window stops answering (logs/kept/*-hung*); it only looks.
+[ -x "$H/hang-watch.sh" ] && { "$H/hang-watch.sh" "$pid" >/dev/null 2>&1 9>&- & }
 # Until the app's process has ended. (tail looks once a second and starts nothing; the loop is for a tail without --pid.)
 tail --pid="$pid" -f /dev/null 2>/dev/null; while kill -0 "$pid" 2>/dev/null; do sleep 2; done
 agent=$(running AMPLibraryAgent)   # after a normal close the audio process goes on for about ten seconds

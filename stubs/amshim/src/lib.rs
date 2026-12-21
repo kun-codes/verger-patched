@@ -155,6 +155,7 @@ pub extern "system" fn DllCanUnloadNow() -> com::Hr { 1 }
 pub extern "system" fn DllMain(_h: *mut std::ffi::c_void, reason: u32, _r: *mut std::ffi::c_void) -> i32 {
     if reason == 1 {
         diag::init();
+        res::init();
         std::thread::spawn(|| unsafe { let mut cookie = std::ptr::null_mut(); CoIncrementMTAUsage(&mut cookie); });
     }
     1
