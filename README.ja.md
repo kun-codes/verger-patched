@@ -49,9 +49,9 @@ cd verger
 
 ### ディストリビューション別
 
-**Arch Linux 系**：準備は不要で、スクリプトが `pacman` を使います。`rust` パッケージが入っている場合は、`rustup` への置き換えを承認してください。
+**Arch Linux 系**：準備は不要です。スクリプトが依存関係だけの `verger` メタパッケージ（`packaging/arch/PKGBUILD`）を作り、`makepkg` と `pacman` で入れます。`rust` パッケージが入っている場合は、`rustup` への置き換えを承認してください。
 
-**Debian・Ubuntu 系**：こちらも準備は不要で、`apt` を使います。`rustup` パッケージがないリリースでは、rustup.rs から入れます。
+**Debian・Ubuntu 系**：こちらも準備は不要です。スクリプトが `verger` メタパッケージ（`packaging/debian/`）を作り、`apt` で入れます。`rustup` パッケージがないリリースでは、rustup.rs から入れます。
 
 **NixOS**：`setup.sh`、`env.sh`、`apple-music.sh` は `shell.nix` の FHS 環境に自動で入ります。`configuration.nix` に次を追加して `sudo nixos-rebuild switch` を実行してください。
 

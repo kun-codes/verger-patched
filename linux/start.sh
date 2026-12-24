@@ -10,6 +10,12 @@ export PATH="/usr/local/bin:/usr/bin:/bin:$PATH"   # the system's python3 runs t
 LOCK="$H/.start.lock"
 # libwayland before 1.23 lacks one function; without it Wine's Wayland driver cannot load (see wlqueue.c)
 # Found by its name through LD_LIBRARY_PATH, because LD_PRELOAD cannot hold a path with a space.
+# The same library shows the desktop's own mouse pointer; env.sh gives Wine a home folder of its own, so tell it which one that is.
+export VERGER_CURSOR_THEME="$(gsettings get org.gnome.desktop.interface cursor-theme 2>/dev/null | tr -d "'")"
+export VERGER_CURSOR_SIZE="$(gsettings get org.gnome.desktop.interface cursor-size 2>/dev/null)"
+[ -n "$VERGER_CURSOR_THEME" ] || unset VERGER_CURSOR_THEME
+# When the picture stood still and that library had to help, it writes a line there (time and reason).
+export VERGER_NOTES="$V/logs/hang-watch.txt"
 [ -f "$H/libwlqueue.so" ] && export LD_LIBRARY_PATH="$H${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" LD_PRELOAD="libwlqueue.so${LD_PRELOAD:+:$LD_PRELOAD}"
 # NVIDIA's EGL otherwise waits for the desktop's frame callback in every buffer swap. GNOME sends none while the window is
 # minimised or covered, so the app froze. The app's frames are paced in stubs/amshim/src/d3d.rs (wait_vblank).
@@ -44,7 +50,8 @@ window() { timeout 15 "$V/env.sh" wine "$H/alive.exe" "$@" >/dev/null 2>&1 9>&-;
 fine() { window "$@"; case $? in 2|124) return 1;; 1) [ "${1:-}" != shown ];; esac; }
 
 # apple-music.sh keeps the logs of the last two starts only, so the log of a crash was gone after two clicks. The log of a
-# start that crashed, waited for a lock or never came up is copied to logs/kept/ (prints the copy's path); the newest ten stay.
+# start that crashed, waited for a lock or never came up, or that the user stopped, is copied to logs/kept/ (prints the copy's
+# path); the newest ten stay.
 # Like every log of the app it can name the account: look through it before you share it.
 keep_log() {   # $1: the reason, or nothing: taken from the log
   local log="$V/logs/last-run.log" k="$V/logs/kept"
@@ -67,16 +74,18 @@ keep_log() {   # $1: the reason, or nothing: taken from the log
     echo "$dst"
   ) 7>>"$k/.lock" 8>&- 9>&-
 }
-# Next to a kept log ($1): where every thread of the app stands, as module+offset. Only while the app still runs.
+# Next to a kept log ($1): where every thread of the app stands, as module+offset. Only while the app still runs. $2: seconds.
 stacks_to() {
   [ -n "${1:-}" ] && [ -f "$H/stacks.exe" ] && [ -n "$(running AppleMusic.exe)" ] || return 0
-  WINEDEBUG=-all timeout 12 "$V/env.sh" wine "$H/stacks.exe" AppleMusic.exe AMPLibraryAgent.exe >"${1%.log}.stacks.txt" 2>/dev/null 8>&- 9>&-
+  WINEDEBUG=-all timeout "${2:-12}" "$V/env.sh" wine "$H/stacks.exe" AppleMusic.exe AMPLibraryAgent.exe >"${1%.log}.stacks.txt" 2>/dev/null 8>&- 9>&-
 }
 
 if [ "${1:-}" = "--quit" ]; then
   # A start in progress holds the lock and has no app process yet: go on until none was in progress.
   exec 8>>"$LOCK"
   log=$(keep_log); case "$log" in *-no-start*.log) stacks_to "$log";; esac   # a start that never came up: say where it waits
+  # "Force quit" on a copy that runs: something was wrong with it, even if its window still answers. Keep what can tell.
+  [ -z "$log" ] && [ -n "$(running AppleMusic.exe)" ] && ! crash_logged && stacks_to "$(keep_log force-quit)" 5
   for _ in $(seq 40); do
     flock -n 8 && idle=1 || idle=0
     quit_all; r=$?
@@ -123,7 +132,7 @@ if [ -n "$pid" ]; then
       while kill -0 $z 2>/dev/null; do [ -n "$(running AppleMusic.exe)" ] || { kill $z; exit 0; }; sleep 0.5; done
       wait $z || exit 0
     fi
-    if [ -n "$crashed" ]; then keep_log crash >/dev/null; elif [ $w != 0 ]; then stacks_to "$(keep_log hang)"; fi
+    if [ -n "$crashed" ]; then keep_log crash >/dev/null; elif [ $w != 0 ]; then stacks_to "$(keep_log hang)"; else stacks_to "$(keep_log restart)" 5; fi
     quit_all || { say_error "The old Apple Music process did not stop."; exit 1; }
   fi
 fi
@@ -139,6 +148,9 @@ keep_log >/dev/null   # of the start before this one, which apple-music.sh now m
 # the same number, and would then not be kept.
 rm -f "$V/logs/kept/.last"
 began=$(date +%s)
+# Wine's server first, with memory instead of files in /tmp for what the app's processes share (see memsect.c). Only the server
+# gets the library. If this fails, Wine starts its server by itself, as without it.
+[ -f "$H/libmemsect.so" ] && LD_LIBRARY_PATH="$H${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" LD_PRELOAD="libmemsect.so${LD_PRELOAD:+:$LD_PRELOAD}" timeout 10 "$V/env.sh" wineserver >/dev/null 2>&1 9>&-
 # apple-music.sh writes logs/last-run.log; without the redirect a second copy goes to the system journal.
 "$V/apple-music.sh" >/dev/null 2>&1 9>&- &
 session=$!

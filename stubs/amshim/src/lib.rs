@@ -6,6 +6,7 @@ pub mod dwrite;
 pub mod geom;
 pub mod glob;
 pub mod mui;
+pub mod resample;
 #[cfg(windows)]
 pub mod appcontainer;
 #[cfg(windows)]
@@ -18,6 +19,14 @@ pub mod designmode;
 pub mod res;
 #[cfg(windows)]
 pub mod pointer;
+#[cfg(windows)]
+pub mod screen;
+#[cfg(windows)]
+pub mod artwork;
+#[cfg(windows)]
+pub mod heapbase;
+#[cfg(windows)]
+pub mod scaler;
 #[cfg(windows)]
 pub mod pkgmgr;
 #[cfg(windows)]
@@ -156,6 +165,7 @@ pub extern "system" fn DllMain(_h: *mut std::ffi::c_void, reason: u32, _r: *mut 
     if reason == 1 {
         diag::init();
         res::init();
+        unsafe { screen::init() };
         std::thread::spawn(|| unsafe { let mut cookie = std::ptr::null_mut(); CoIncrementMTAUsage(&mut cookie); });
     }
     1

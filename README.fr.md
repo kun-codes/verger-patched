@@ -49,9 +49,9 @@ Comptez environ 2 Go d'espace disque.
 
 ### Selon votre distribution
 
-**Arch Linux et dérivées** : rien à préparer, le script passe par `pacman`. Si le paquet `rust` est installé, acceptez qu'il soit remplacé par `rustup`.
+**Arch Linux et dérivées** : rien à préparer. Le script construit le métapaquet `verger` (`packaging/arch/PKGBUILD`), qui ne contient que les dépendances, et l'installe avec `makepkg` et `pacman`. Si le paquet `rust` est installé, acceptez qu'il soit remplacé par `rustup`.
 
-**Debian, Ubuntu et dérivées** : rien à préparer non plus, le script passe par `apt`. Si votre version n'a pas de paquet `rustup`, il l'installe depuis rustup.rs.
+**Debian, Ubuntu et dérivées** : rien à préparer non plus. Le script construit le métapaquet `verger` (`packaging/debian/`) et l'installe avec `apt`. Si votre version n'a pas de paquet `rustup`, il l'installe depuis rustup.rs.
 
 **NixOS** : `setup.sh`, `env.sh` et `apple-music.sh` entrent tout seuls dans l'environnement FHS décrit par `shell.nix`. Il reste à ajouter ceci à `configuration.nix`, puis à lancer `sudo nixos-rebuild switch` :
 

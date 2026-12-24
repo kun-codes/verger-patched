@@ -388,10 +388,20 @@ unsafe extern "system" fn wait_vblank(_: *mut Obj) -> Hr {
     let (mut now, mut freq) = (0i64, 0i64);
     QueryPerformanceCounter(&mut now);
     QueryPerformanceFrequency(&mut freq);
-    let ms = crate::geom::until_next_tick(now, freq, 60);
-    if ms > 0 { Sleep(ms); }
+    // Sleep counts in whole milliseconds, which is 0.3 to 0.5 ms of jitter; this waits in steps of 100 ns.
+    let wait = crate::geom::until_next_tick_100ns(now, freq, frame_hz());
+    if wait > 0 { NtDelayExecution(0, &-wait); }
     S_OK
 }
+#[link(name = "ntdll")]
+extern "system" { fn NtDelayExecution(alertable: u8, interval: *const i64) -> i32; }
+
+/// Frames per second of the app's compositor: what suits the screen the window is on (screen.rs), or the number in AMSHIM_HZ (30 to 500).
+pub fn frame_hz() -> i64 {
+    static FIXED: std::sync::OnceLock<Option<i64>> = std::sync::OnceLock::new();
+    FIXED.get_or_init(|| crate::geom::hz_from(std::env::var("AMSHIM_HZ").ok().as_deref())).unwrap_or_else(|| SCREEN_HZ.load(std::sync::atomic::Ordering::Relaxed))
+}
+pub static SCREEN_HZ: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(60);
 
 #[repr(C)]
 pub struct QueryAdapterInfo { adapter: u32, ty: u32, data: *mut c_void, size: u32 }
@@ -424,7 +434,6 @@ extern "system" {
     fn SetEvent(h: *mut c_void) -> i32;
     fn QueryPerformanceCounter(c: *mut i64) -> i32;
     fn QueryPerformanceFrequency(f: *mut i64) -> i32;
-    fn Sleep(ms: u32);
     fn CreateEventW(a: *mut c_void, manual: i32, init: i32, name: *const u16) -> *mut c_void;
     fn LoadLibraryW(name: *const u16) -> *mut c_void;
     fn GetProcAddress(m: *mut c_void, name: *const u8) -> *mut c_void;

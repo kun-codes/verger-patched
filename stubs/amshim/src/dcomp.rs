@@ -671,6 +671,8 @@ mod win {
         let list = TARGETS.lock().unwrap();
         show_targets(&list, only);
     }
+    /// Shows the last picture once more: the desktop waits for one (screen.rs, WM_REDRAW).
+    pub unsafe fn redraw() { show(None); }
     unsafe extern "system" fn commit(_: *mut Obj) -> Hr {
         let _lock = crate::d2d::D2dLock::new();
         let list = TARGETS.lock().unwrap();
@@ -704,7 +706,8 @@ mod win {
         let (mut now, mut freq) = (0, 0);
         QueryPerformanceCounter(&mut now);
         QueryPerformanceFrequency(&mut freq);
-        *s = [now, 60 | (1 << 32), now, freq, now + freq / 60];
+        let hz = crate::d3d::frame_hz();
+        *s = [now, hz | (1 << 32), now, freq, now + freq / hz];
         S_OK
     }
     unsafe extern "system" fn check_state(_: *mut Obj, valid: *mut i32) -> Hr { *valid = 1; S_OK }
@@ -952,6 +955,7 @@ mod win {
     ]);
 
     unsafe fn create_device(rendering: *mut Obj, iid: *const Guid, out: *mut *mut Obj) -> Hr {
+        crate::heapbase::hook();
         trace(&format!("dcomp CreateDevice {} rendering={rendering:?}", gs(&*iid)));
         let d3d = if rendering.is_null() { None } else { d3d_of(rendering) };
         let d = Box::into_raw(Box::new(Device {
@@ -967,7 +971,7 @@ mod win {
     #[no_mangle]
     pub unsafe extern "system" fn DCompositionCreateDevice2(r: *mut Obj, iid: *const Guid, out: *mut *mut Obj) -> Hr {
         static HOOK: std::sync::Once = std::sync::Once::new();
-        HOOK.call_once(crate::diag::hook_dwmcore);
+        HOOK.call_once(|| crate::diag::hook_dwmcore());
         create_device(r, iid, out)
     }
     #[no_mangle]

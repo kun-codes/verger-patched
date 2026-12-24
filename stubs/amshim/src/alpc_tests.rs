@@ -105,9 +105,38 @@ fn full_conversation() {
 
 #[test]
 fn signals_through_private_handle() {
-    let p = st().new_port(Kind::Connection, Vec::new(), 0);
+    let p = st().new_port(Kind::Connection, Vec::new(), 0, 0);
     p.push(Msg { bytes: empty_msg(LPC_DATAGRAM, 0), ctx: 0 });
     let last = ev::LAST_SET.with(|c| c.get());
     assert_eq!(last, p.own);
     assert_ne!(last, p.h);
+}
+
+#[test]
+fn a_waitable_port_says_that_it_is_empty() {
+    unsafe {
+        let name: Vec<u16> = "\\RPC Control\\waitable".encode_utf16().collect();
+        let us = ustr(&name);
+        let oa = ObjectAttributes { length: 48, root: null_mut(), name: &us };
+        let flags = [0x70000u32; 18];
+        let pa = flags.as_ptr() as *const c_void;
+        let (mut server, mut client, mut comm) = (null_mut(), null_mut(), null_mut());
+        assert_eq!(NtAlpcCreatePort(&mut server, &oa, pa), OK);
+        let read = |port| {   // as CoreMessaging does: without a time limit
+            let mut b = buf(&[]);
+            let mut len = std::mem::size_of::<Buf>();
+            (NtAlpcSendWaitReceivePort(port, 0, null_mut(), null_mut(), &mut b.h, &mut len, null_mut(), null()), b)
+        };
+        assert_eq!(read(server).0, UNSUCCESSFUL);
+        let mut c = buf(&[7; 24]);
+        assert_eq!(NtAlpcConnectPort(&mut client, &us, null(), pa, 0, null(), &mut c.h, null_mut(), null_mut(), null_mut(), null()), OK);
+        let (st, mut req) = read(server);
+        assert_eq!((st, req.h.ty), (OK, LPC_CONNECTION_REQUEST));
+        assert_eq!(NtAlpcAcceptConnectPort(&mut comm, server, 0, null(), null(), null_mut(), &mut req.h, null_mut(), 1), OK);
+        assert_eq!(read(client).1.h.ty, LPC_CONNECTION_REPLY);
+        assert_eq!(read(client).0, UNSUCCESSFUL);
+        for i in 1..=2 { assert_eq!(NtAlpcSendWaitReceivePort(comm, 0x10000, &mut buf(&[i]).h, null_mut(), null_mut(), null_mut(), null_mut(), null()), OK); }
+        assert_eq!([read(client).1.data[0], read(client).1.data[0]], [1, 2]);
+        assert_eq!(read(client).0, UNSUCCESSFUL);
+    }
 }

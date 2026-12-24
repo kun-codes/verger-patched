@@ -4,7 +4,8 @@
 #   window   the one that draws and takes clicks: alive.exe sends it a message
 #   events   the one in which Wine reads what the desktop sends. It also answers GNOME's "is it still there?", so GNOME's
 #            "is not responding" box is about this one. Healthy, it waits in poll(); stuck, it waits elsewhere and never runs.
-#            Taken to be the only thread with the app's name that waits in poll(), the same one in two looks in a row.
+#            wlqueue.c names it verger-events. Without that name it is taken to be the only thread with the app's name that waits
+#            in poll(), the same one in two looks in a row.
 # One of them stuck in two looks in a row: logs/kept/<time>-hung.stacks.txt (last healthy look, where every thread
 # stands, twice), at most three times per run. When the app has ended, its log goes next to the first of them
 # (<time>-hung.log, at most 12 MB; it can name the account), unless the start script has kept that log already.
@@ -35,8 +36,9 @@ agent() {   # an audio process of this copy's Wine prefix still runs
 say() { echo "$(date '+%F %T') $*" >>"$NOTE"; }
 switches() { awk '/ctxt/{s+=$2} END{print s+0}' "$1/status"; }
 find_reader() {   # the only thread with the app's own name that waits in poll()
-  local t l=; for t in /proc/"$pid"/task/*; do
-    [ "$(cat "$t/comm")" = AppleMusic.exe ] && case "$(cat "$t/wchan")" in *poll*) l="$l $t";; esac
+  local t c l=; for t in /proc/"$pid"/task/*; do
+    c=$(cat "$t/comm"); [ "$c" = verger-events ] && { echo "$t"; return; }
+    [ "$c" = AppleMusic.exe ] && case "$(cat "$t/wchan")" in *poll*) l="$l $t";; esac
   done 2>/dev/null; set -- $l; [ $# = 1 ] && echo "$1"
 }
 look() {   # sets window and events to ok, STUCK, none (no window yet or any more) or unknown
@@ -49,7 +51,7 @@ look() {   # sets window and events to ok, STUCK, none (no window yet or any mor
   if [ -z "$reader" ]; then   # a busy reader or another thread in poll() at that moment must not decide it
     c=$(find_reader)
     if [ -n "$c" ] && [ "$c" = "$cand" ]; then times=$((times + 1)); else cand=$c; times=1; fi
-    [ -n "$c" ] && [ $times -ge 2 ] && { reader=$c; seen=; say "events thread ${reader##*/}"; }
+    [ -n "$c" ] && { [ $times -ge 2 ] || [ "$(cat "$c/comm" 2>/dev/null)" = verger-events ]; } && { reader=$c; seen=; say "events thread ${reader##*/}"; }
   fi
   if [ -n "$reader" ] && s=$(switches "$reader" 2>/dev/null); then
     case "$(cat "$reader/wchan" 2>/dev/null)" in

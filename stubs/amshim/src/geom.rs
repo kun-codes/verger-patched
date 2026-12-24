@@ -169,12 +169,15 @@ pub fn gradient_strip(stops: &[(f32, [f32; 4])], out: &mut [u8]) {
     }
 }
 
-pub fn until_next_tick(now: i64, freq: i64, hz: i64) -> u32 {
-    if freq <= 0 || hz <= 0 { return 0; }
+/// Time to the next tick of an even grid of `hz` ticks per second, in units of 100 ns (at least 1; 0 for nonsense).
+pub fn until_next_tick_100ns(now: i64, freq: i64, hz: i64) -> i64 {
+    if freq <= 0 || hz <= 0 || freq < hz { return 0; }
     let period = freq / hz;
     let left = period - now.rem_euclid(period);
-    ((left * 1000 + freq - 1) / freq).max(1) as u32
+    ((left as i128 * 10_000_000 + freq as i128 - 1) / freq as i128).max(1) as i64
 }
+
+pub fn hz_from(v: Option<&str>) -> Option<i64> { v?.trim().parse().ok().filter(|h| (30..=500).contains(h)) }
 
 pub fn ease_out(from: f64, to: f64, elapsed_ms: u32, total_ms: u32) -> f64 {
     let t = (elapsed_ms as f64 / total_ms as f64).min(1.0);
@@ -205,6 +208,62 @@ pub fn scissor(clip: Option<[f32; 4]>, w: u32, h: u32) -> [i32; 4] {
     let Some(c) = clip else { return [0, 0, w, h] };
     let (l, t) = ((c[0].round() as i32).clamp(0, w), (c[1].round() as i32).clamp(0, h));
     [l, t, (c[2].round() as i32).clamp(l, w), (c[3].round() as i32).clamp(t, h)]
+}
+
+/// Where a window goes when its scale (`old` to `new` DPI) or its screen changes. On the same screen it keeps its size to the eye. On
+/// another one it takes the same part of the screen, at the same relative place: `part` is that screen's size over the old one's in the
+/// desktop's units, as (number, of).
+pub fn on_screen(r: [i32; 4], from: [i32; 4], to: [i32; 4], old: u32, new: u32, part: (i64, i64)) -> [i32; 4] {
+    let ratio = |v: i32, n: i64, d: i64| (2 * v as i64 * n + d).div_euclid(2 * d) as i32;
+    let len = |a: usize| ratio(r[a + 2] - r[a], new as i64 * part.0, old as i64 * part.1);
+    if from == to { return [r[0], r[1], r[0] + len(0), r[1] + len(1)]; }
+    let one = |a: usize| {
+        let (whole, free) = (to[a + 2] - to[a], from[a + 2] - from[a] - (r[a + 2] - r[a]));
+        let l = len(a).min(whole);
+        let at = if free > 0 { ratio(r[a] - from[a], (whole - l) as i64, free as i64) } else { 0 };
+        (to[a] + at.clamp(0, whole - l), l)
+    };
+    let (x, y) = (one(0), one(1));
+    [x.0, y.0, x.0 + x.1, y.0 + y.1]
+}
+
+/// A screen's size over another's in the desktop's units (pixels / scale), by the side that is the tighter one; (1, 1) without the scales.
+pub fn part_of(from: [i32; 4], from_scale: u32, to: [i32; 4], to_scale: u32) -> (i64, i64) {
+    if from_scale == 0 || to_scale == 0 { return (1, 1); }
+    let side = |a: usize| ((to[a + 2] - to[a]) as i64 * from_scale as i64, (from[a + 2] - from[a]) as i64 * to_scale as i64);
+    let (w, h) = (side(0), side(1));
+    if w.1 <= 0 || h.1 <= 0 || w.0 <= 0 || h.0 <= 0 { return (1, 1); }
+    if w.0 * h.1 <= h.0 * w.1 { w } else { h }
+}
+
+/// Frames a second to draw at on a screen with this refresh rate: the rate itself, or an even part of it where it is very high.
+pub fn rate_for(refresh: u32) -> u32 {
+    if !(30..=1000).contains(&refresh) { return 60; }
+    (1..).map(|n| refresh / n).find(|&f| f <= 165).unwrap()
+}
+
+/// The address of a cover ("/image/thumb/.../375x375bb.jpg") with a size half as big again (artwork.rs), or None for what is no cover
+/// or a small one.
+pub fn bigger_cover(path: &str, dpi: u32) -> Option<String> {
+    let (dir, file) = path.rsplit_once('/').filter(|(d, _)| d.starts_with("/image/thumb/"))?;
+    let digits = |s: &str| s.bytes().take_while(u8::is_ascii_digit).count();
+    let a = digits(file);
+    let rest = file.get(a..)?.strip_prefix('x')?;
+    let b = digits(rest);
+    let (w, h): (u32, u32) = (file[..a].parse().ok()?, rest[..b].parse().ok()?);
+    if !rest.as_bytes().get(b)?.is_ascii_alphabetic() || h == 0 || h > w.checked_mul(4)? { return None; }
+    Some(format!("{dir}/{}x{}{}", bigger(w, dpi)?, (3 * h).div_ceil(2), &rest[b..]))
+}
+
+/// Half as wide again, for widths of 200 to 700 units; None for the others, which stay.
+pub fn bigger(w: u32, dpi: u32) -> Option<u32> { (200 * dpi..=700 * dpi).contains(&w.checked_mul(96)?).then(|| (3 * w).div_ceil(2)) }
+
+/// The number in Wine's `return NtUserCallHwnd(hwnd, number)`; None when these bytes (22 of them) are something else.
+pub fn call_hwnd_code(b: &[u8]) -> Option<u32> {
+    // sub rsp,40 ; mov edx,number ; call [rip+x] ; cdqe, where the result has a sign ; add rsp,40 ; ret
+    let end = [0x48, 0x83, 0xc4, 0x28, 0xc3];
+    let same = b.len() >= 22 && b[..5] == [0x48, 0x83, 0xec, 0x28, 0xba] && b[9..11] == [0xff, 0x15] && (b[15..20] == end || b[15..17] == [0x48, 0x98] && b[17..22] == end);
+    same.then(|| u32::from_le_bytes([b[5], b[6], b[7], b[8]]))
 }
 
 #[cfg(test)]
@@ -242,9 +301,21 @@ mod tests {
 
     #[test]
     fn vblank_grid() {
-        assert_eq!(until_next_tick(0, 1_000_000, 60), 17);
-        assert_eq!(until_next_tick(16_000, 1_000_000, 60), 1);
-        assert_eq!(until_next_tick(5, 0, 60), 0);
+        use super::until_next_tick_100ns as next;
+        assert_eq!(next(0, 10_000_000, 60), 166_666);
+        assert_eq!(next(166_665, 10_000_000, 60), 1);
+        assert_eq!(next(0, 10_000_000, 240), 41_666);
+        assert_eq!(next(16_000, 1_000_000, 60), 6_660);
+        assert_eq!(next(i64::MAX - 5, 10_000_000, 240) > 0, true);
+        assert_eq!(next(5, 0, 60), 0);
+        assert_eq!(next(5, 10, 60), 0);
+    }
+
+    #[test]
+    fn frame_rate_setting() {
+        use super::hz_from;
+        for v in [None, Some(""), Some("abc"), Some("0"), Some("-5"), Some("29"), Some("501")] { assert_eq!(hz_from(v), None, "{v:?}"); }
+        for (v, hz) in [(" 240 ", 240), ("165", 165), ("30", 30), ("500", 500)] { assert_eq!(hz_from(Some(v)), Some(hz), "{v:?}"); }
     }
 
     #[test]
@@ -338,5 +409,58 @@ mod tests {
         assert_eq!(transform_rect([0.0, 0.0, 10.0, 10.0], Some(&m)), Some([5.0, 90.0, 25.0, 100.0]));
         assert_eq!(transform_rect([0.0, 0.0, 1.0, 1.0], Some(&[1.0, 0.5, 0.0, 1.0, 0.0, 0.0])), None);
         assert_eq!(transform_rect([3.0, 3.0, 1.0, 1.0], None), Some([1.0, 1.0, 3.0, 3.0]));
+    }
+
+    #[test]
+    fn window_changes_screen() {
+        let (big, small) = ([0, 0, 3840, 2160], [3840, 0, 5760, 1080]);
+        let (there, back) = (part_of(big, 180, small, 120), part_of(small, 120, big, 180));
+        assert_eq!((there.0 * 4, back.0 * 3), (there.1 * 3, back.1 * 4));   // 1920 of 2560 and the other way round
+        assert_eq!(on_screen([300, 150, 1800, 1200], big, small, 144, 96, there), [3990, 75, 4740, 600]);
+        assert_eq!(on_screen([3990, 75, 4740, 600], small, big, 96, 144, back), [300, 150, 1800, 1200]);
+        assert_eq!(on_screen([-50, -20, 3840, 2160], big, small, 144, 96, there), [3840, 0, 5760, 1080]);   // larger than the screen
+        assert_eq!(on_screen([3000, 1800, 3900, 2700], big, small, 144, 96, there), [5310, 630, 5760, 1080]);   // hangs over the edge
+        assert_eq!(on_screen([0, 0, 100, 100], big, [-1920, -300, 0, 780], 144, 96, there), [-1920, -300, -1870, -250]);
+        assert_eq!(on_screen([0, 0, 1500, 900], big, small, 144, 96, part_of(big, 0, small, 120)), [3840, 0, 4840, 600]);   // scales not known
+        assert_eq!(part_of(big, 180, [0, 0, 1080, 1920], 120), (1080 * 180, 3840 * 120));   // a turned screen: its narrow side
+    }
+
+    #[test]
+    fn rates() {
+        for (screen, frames) in [(60, 60), (75, 75), (120, 120), (144, 144), (165, 165), (240, 120), (360, 120), (480, 160), (0, 60), (1, 60), (5000, 60)] {
+            assert_eq!(rate_for(screen), frames, "{screen}");
+        }
+    }
+
+    #[test] fn a_window_there_and_back() {
+        let (big, small) = ([0, 0, 3840, 2160], [3840, 0, 5760, 1080]);
+        // the scale is named before the screen, both ways
+        let a = on_screen([0, 0, 2880, 1620], big, big, 144, 96, (1, 1));
+        let b = on_screen(a, big, small, 96, 96, part_of(big, 180, small, 120));
+        assert_eq!((a, b), ([0, 0, 1920, 1080], [3840, 0, 5280, 810]));
+        let c = on_screen(b, small, small, 96, 144, (1, 1));
+        assert_eq!((c, on_screen(c, small, big, 144, 144, part_of(small, 120, big, 180))), ([3840, 0, 6000, 1215], [0, 0, 2880, 1620]));
+    }
+    #[test] fn finds_the_number_of_the_call() {
+        let mut b = [0x48, 0x83, 0xec, 0x28, 0xba, 6, 0, 0, 0, 0xff, 0x15, 0x19, 0x56, 0x0c, 0, 0x48, 0x98, 0x48, 0x83, 0xc4, 0x28, 0xc3];
+        assert_eq!(call_hwnd_code(&b), Some(6));
+        assert_eq!(call_hwnd_code(&b[..21]), None);
+        assert_eq!(call_hwnd_code(&[&b[..15], &b[17..], &[0x90, 0x90]].concat()), Some(6));
+        assert_eq!(call_hwnd_code(&[&b[..15], &b[17..21], &[0x90; 3]].concat()), None);
+        b[9] = 0xe8;
+        assert_eq!(call_hwnd_code(&b), None);
+    }
+    #[test]
+    fn covers_grow_and_the_rest_stays() {
+        let p = |f: &str| format!("/image/thumb/Music1/v4/ab/cd/x.jpg/{f}");
+        let to = |f: &str, dpi| bigger_cover(&p(f), dpi).map(|s| s.rsplit('/').next().unwrap().to_string());
+        assert_eq!(to("375x375bb.jpg", 144).as_deref(), Some("563x563bb.jpg"));
+        assert_eq!(to("660x372sr.webp", 144).as_deref(), Some("990x558sr.webp"));
+        assert_eq!(to("375x375SC.DN02.jpg?l=en-US", 144).as_deref(), Some("563x563SC.DN02.jpg?l=en-US"));
+        assert_eq!(to("250x250sr.jpg", 96).as_deref(), Some("375x375sr.jpg"));
+        for f in ["60x60bb.jpg", "150x150sr.jpg", "2400x999sr.jpg", "375x375", "375x0bb.jpg", "x375bb.jpg", "375bb.jpg", "99999999999x9bb.jpg", ""] { assert_eq!(to(f, 144), None, "{f}"); }
+        assert_eq!(bigger_cover("/v1/catalog/375x375bb.jpg", 144), None);
+        assert_eq!([0, 150, 299, 300, 375, 1050, 1051, u32::MAX].map(|w| bigger(w, 144)), [None, None, None, Some(450), Some(563), Some(1575), None, None]);
+        assert_eq!(bigger_cover("375x375bb.jpg", 144), None);
     }
 }

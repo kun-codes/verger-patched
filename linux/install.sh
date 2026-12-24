@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Second step, after ../setup.sh: sharp picture on Wayland, three patches for Wine, and a launcher in the app menu.
+# Second step, after ../setup.sh: sharp picture on Wayland, three patches for Wine, the app's icons, and a launcher in the app menu.
 set -euo pipefail
 H="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"; V="$(cd "$H/.." && pwd)"
 WINEDLLS="$V/wine/lib/wine/x86_64-windows"; WINESOS="$V/wine/lib/wine/x86_64-unix"
@@ -30,35 +30,44 @@ done
 [[ "$V" != *[\"\`\$\\%:]* ]] || die "the folder's path contains one of \" \` \$ \\ % : and a launcher cannot hold that; move it"
 export WINEDEBUG=-all
 reg() { "$V/env.sh" wine reg "$@" /f >/dev/null 2>&1; }
+FONTS='HKLM\Software\Microsoft\Windows NT\CurrentVersion\Fonts' FONTDIR="$V/prefix/drive_c/windows/Fonts"
+declare -A ICONS=([Segoe Fluent Icons]=verger-fluent.ttf [Segoe MDL2 Assets]=verger-mdl2.ttf) REAL=([Segoe Fluent Icons]=SegoeIcons.ttf [Segoe MDL2 Assets]=segmdl2.ttf)
+has() { "$V/env.sh" wine reg query "$FONTS" /v "$1 (TrueType)" 2>/dev/null | tr -d '\r' | sed -n 's/.*REG_SZ *//p'; }   # the file of a font, if there is one
 
 if [ $UNDO = 1 ]; then
   reg delete 'HKCU\Software\Wine\Drivers' /v Graphics || true
   reg delete 'HKCU\Control Panel\Desktop' /v LogPixels || true
+  for n in "${!ICONS[@]}"; do
+    if [ "$(has "$n")" = "${ICONS[$n]}" ]; then reg delete "$FONTS" /v "$n (TrueType)" || true; fi
+    rm -f "$FONTDIR/${ICONS[$n]}"
+  done
   "$H/set-frame.sh" --undo
   "$V/env.sh" wineserver -k || true; "$V/env.sh" wineserver -w
   for f in "$WINEDLLS"/{ntdll,rpcrt4}.dll "$WINESOS/winewayland.so"; do [ ! -f "$f.orig" ] || mv -f "$f.orig" "$f"; done
   ! grep -qsF "Exec=\"$H/start.sh\"" "$ENTRY" || rm -f "$ENTRY"   # only this folder's launcher
-  rm -f "$H/libwlqueue.so" "$H/alive.exe" "$H/stacks.exe" "$H/.stopped" "$H/.reopened"
+  rm -f "$H/libwlqueue.so" "$H/libmemsect.so" "$H/alive.exe" "$H/stacks.exe" "$H/.stopped" "$H/.reopened"
   echo "undone; ./apple-music.sh still starts the app"; exit
 fi
 
 echo "==> helpers"
 x86_64-w64-mingw32-gcc -O2 -s -mwindows -o "$H/alive.exe" "$H/alive.c"
 x86_64-w64-mingw32-gcc -O2 -s -o "$H/stacks.exe" "$H/stacks.c" -ldbghelp -lpsapi
-if python3 -I -c 'import ctypes; ctypes.CDLL("libwayland-client.so.0").wl_display_create_queue_with_name' 2>/dev/null; then
-  rm -f "$H/libwlqueue.so"; echo "libwayland is new enough"
-else
-  cc -O2 -s -shared -fPIC -o "$H/libwlqueue.so" "$H/wlqueue.c" -l:libwayland-client.so.0 2>/dev/null ||
-    cc -O2 -s -shared -fPIC -o "$H/libwlqueue.so" "$H/wlqueue.c"
-  echo "libwayland lacks one function: added by linux/libwlqueue.so"
-fi
+lib() {   # lib <name> <more for the compiler>
+  local n="$1"; shift; cc -O2 -s -shared -fPIC -o "$H/lib$n.so.new" "$H/$n.c" "$@" && mv -f "$H/lib$n.so.new" "$H/lib$n.so"
+}
+# Ubuntu's package has the library without the name that the linker looks for
+lib wlqueue -l:libwayland-client.so.0 -ldl
+lib memsect -ldl || { rm -f "$H/libmemsect.so"; echo "without libmemsect.so: Wine keeps shared memory in files in /tmp"; }
 
 echo "==> patches for Wine"
 "$V/env.sh" wineserver -k || true; "$V/env.sh" wineserver -w   # nothing may run on the old files
+# The same build, patched before: only a few bytes differ. Another build of the same size differs in many places.
+same() { [ "$(stat -c %s "$1")" = "$(stat -c %s "$2")" ] && [ "$( (cmp -l "$1" "$2" || true) | head -4001 | wc -l)" -le 4000 ]; }
 patch() {   # patch <file> <script>; the first file stays as .orig, and a Wine fetched later by setup.sh replaces it
   local f="$1" n="$(basename "$1")"
   if python3 -I "$H/winefix/$2" "$f" "$f.new" 2>/dev/null; then cp -p "$f" "$f.orig"
-  elif [ -f "$f.orig" ] && python3 -I "$H/winefix/$2" "$f.orig" "$f.new" >/dev/null && cmp -s "$f.new" "$f"; then rm -f "$f.new"; echo "$n: patched already"; return
+  elif [ -f "$f.orig" ] && python3 -I "$H/winefix/$2" "$f.orig" "$f.new" >/dev/null && same "$f" "$f.orig"; then
+    cmp -s "$f.new" "$f" && { rm -f "$f.new"; echo "$n: patched already"; return; }   # else: the patch has changed since then
   else rm -f "$f.new"; echo "$n: left as it is, this Wine build is not the one the patch was made for"; return; fi
   chmod --reference="$f.orig" "$f.new"; mv -f "$f.new" "$f"
 }
@@ -74,6 +83,19 @@ echo "==> Wayland driver, scale $SCALE %"
 reg add 'HKCU\Software\Wine\Drivers' /v Graphics /t REG_SZ /d wayland,x11 || die "could not write to the registry"
 reg add 'HKCU\Control Panel\Desktop' /v LogPixels /t REG_DWORD /d $((96 * SCALE / 100)) || die "could not write to the registry"
 "$H/set-frame.sh" "$SCALE"
+"$V/env.sh" wineserver -w
+
+echo "==> icons"
+# The app draws its signs (search, back, "...") with two fonts of Windows. These are own drawings under the same names.
+if t=$(mktemp -d) && python3 "$H/icons.py" "$t" >/dev/null && mkdir -p "$FONTDIR"; then
+  for n in "${!ICONS[@]}"; do
+    had=$(has "$n") || true
+    [ ! -f "$FONTDIR/${REAL[$n]}" ] || had="${REAL[$n]}"      # Microsoft's own, put there by hand
+    [ -z "$had" ] || [ "$had" = "${ICONS[$n]}" ] || { echo "$n: there is one already ($had), left as it is"; continue; }
+    cp "$t/${ICONS[$n]}" "$FONTDIR/" && reg add "$FONTS" /v "$n (TrueType)" /t REG_SZ /d "${ICONS[$n]}" || echo "$n: could not be added"
+  done
+else echo "the icon font could not be made (fontTools missing?); some buttons stay without a sign"; fi
+[ -z "${t:-}" ] || rm -rf "$t"
 "$V/env.sh" wineserver -w
 
 echo "==> launcher"

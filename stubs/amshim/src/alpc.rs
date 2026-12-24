@@ -6,6 +6,7 @@ use std::time::{Duration, Instant};
 type Ntstatus = i32;
 pub const OK: Ntstatus = 0;
 pub const TIMEOUT: Ntstatus = 0x102;
+pub const UNSUCCESSFUL: Ntstatus = 0xC000_0001u32 as i32;
 pub const BUFFER_TOO_SMALL: Ntstatus = 0xC000_0023u32 as i32;
 pub const INVALID_HANDLE: Ntstatus = 0xC000_0008u32 as i32;
 pub const INVALID_PARAMETER: Ntstatus = 0xC000_000Du32 as i32;
@@ -25,6 +26,7 @@ pub const LPC_CONTINUATION_REQUIRED: u16 = 0x2000;
 const MSGFLG_SYNC_REQUEST: u32 = 0x20000;
 const SYNC_CONNECTION: u32 = 0x20000;
 pub const HDR: usize = 40;
+pub const WAITABLE_PORT: u32 = 0x40000;   // in the port's attributes: its owner waits on the handle and reads when that is signalled
 
 pub const ATTR_CONTEXT: u32 = 0x2000_0000;
 const ATTR_SIZES: [(u32, usize); 7] = [
@@ -134,6 +136,7 @@ struct Port {
     kind: Kind,
     name: Vec<u16>,
     ctx: usize,
+    waitable: bool,
     q: Mutex<VecDeque<Msg>>,
     cv: Condvar,
     peer: Mutex<Weak<Port>>,
@@ -161,10 +164,10 @@ fn st() -> MutexGuard<'static, State> {
 
 impl State {
     fn id(&mut self) -> u32 { self.next_id = self.next_id.wrapping_add(1).max(0x100); self.next_id }
-    fn new_port(&mut self, kind: Kind, name: Vec<u16>, ctx: usize) -> Arc<Port> {
+    fn new_port(&mut self, kind: Kind, name: Vec<u16>, ctx: usize, flags: u32) -> Arc<Port> {
         let h = ev::create();
         let p = Arc::new(Port {
-            h, own: ev::dup(h), kind, name, ctx,
+            h, own: ev::dup(h), kind, name, ctx, waitable: flags & WAITABLE_PORT != 0,
             q: Mutex::new(VecDeque::new()), cv: Condvar::new(),
             peer: Mutex::new(Weak::new()), conn: Mutex::new(Weak::new()),
         });
@@ -254,6 +257,8 @@ unsafe fn name_of(u: *const UnicodeString) -> Vec<u16> {
     std::slice::from_raw_parts((*u).buf, (*u).len as usize / 2).to_vec()
 }
 
+unsafe fn port_flags(pa: *const c_void) -> u32 { if pa.is_null() { 0 } else { *(pa as *const u32) } }
+
 fn lookup(h: *mut c_void) -> Option<Arc<Port>> { st().ports.get(&(h as usize)).cloned() }
 
 #[no_mangle]
@@ -270,17 +275,17 @@ pub unsafe extern "system" fn AlpcInitializeMessageAttribute(flags: u32, buf: *m
 pub unsafe extern "system" fn AlpcGetMessageAttribute(buf: *mut u32, flag: u32) -> *mut c_void { attr_ptr(buf, flag) as _ }
 
 #[no_mangle]
-pub unsafe extern "system" fn NtAlpcCreatePort(out: *mut *mut c_void, oa: *const ObjectAttributes, _pa: *const c_void) -> Ntstatus {
+pub unsafe extern "system" fn NtAlpcCreatePort(out: *mut *mut c_void, oa: *const ObjectAttributes, pa: *const c_void) -> Ntstatus {
     if out.is_null() { return INVALID_PARAMETER; }
     let name = if oa.is_null() { Vec::new() } else { name_of((*oa).name) };
-    let p = st().new_port(Kind::Connection, name, 0);
+    let p = st().new_port(Kind::Connection, name, 0, port_flags(pa));
     *out = p.h as _;
     OK
 }
 
 #[no_mangle]
 pub unsafe extern "system" fn NtAlpcConnectPort(
-    out: *mut *mut c_void, name: *const UnicodeString, _oa: *const c_void, _pa: *const c_void, flags: u32,
+    out: *mut *mut c_void, name: *const UnicodeString, _oa: *const c_void, pa: *const c_void, flags: u32,
     _sid: *const c_void, cmsg: *mut PortMessage, len: *mut usize, _oattr: *mut u32, _iattr: *mut u32, timeout: *const i64,
 ) -> Ntstatus {
     if out.is_null() { return INVALID_PARAMETER; }
@@ -289,7 +294,7 @@ pub unsafe extern "system" fn NtAlpcConnectPort(
     let Some(server) = s.ports.values().find(|p| p.kind == Kind::Connection && !want.is_empty() && p.name == want).cloned() else {
         return NAME_NOT_FOUND;
     };
-    let client = s.new_port(Kind::Client, Vec::new(), 0);
+    let client = s.new_port(Kind::Client, Vec::new(), 0, port_flags(pa));
     *lock(&client.conn) = Arc::downgrade(&server);
     let id = s.id();
     let mut req = if cmsg.is_null() { vec![0u8; HDR] } else { read_msg(cmsg) };
@@ -311,7 +316,7 @@ pub unsafe extern "system" fn NtAlpcConnectPort(
 
 #[no_mangle]
 pub unsafe extern "system" fn NtAlpcAcceptConnectPort(
-    out: *mut *mut c_void, conn: *mut c_void, _flags: u32, _oa: *const c_void, _pa: *const c_void, ctx: *mut c_void,
+    out: *mut *mut c_void, conn: *mut c_void, _flags: u32, _oa: *const c_void, pa: *const c_void, ctx: *mut c_void,
     req: *mut PortMessage, _attrs: *mut u32, accept: u8,
 ) -> Ntstatus {
     if req.is_null() { return INVALID_PARAMETER; }
@@ -322,7 +327,7 @@ pub unsafe extern "system" fn NtAlpcAcceptConnectPort(
     let ty = if accept != 0 { LPC_CONNECTION_REPLY } else { LPC_CONNECTION_REFUSED };
     set_hdr(&mut reply, ty, id);
     if accept != 0 {
-        let sp = s.new_port(Kind::ServerComm, Vec::new(), ctx as usize);
+        let sp = s.new_port(Kind::ServerComm, Vec::new(), ctx as usize, port_flags(pa));
         *lock(&sp.peer) = Arc::downgrade(&pc.client);
         *lock(&sp.conn) = s.ports.get(&(conn as usize)).map(Arc::downgrade).unwrap_or_default();
         *lock(&pc.client.peer) = Arc::downgrade(&sp);
@@ -398,6 +403,9 @@ pub unsafe extern "system" fn NtAlpcSendWaitReceivePort(
             return OK;
         }
         match dl {
+            // CoreMessaging reads until it is told so that nothing is left; waiting here for the next message stopped the program's
+            // window for good as soon as its port had got a first one.
+            None if p.waitable => return UNSUCCESSFUL,
             None => q = p.cv.wait(q).unwrap_or_else(|e| e.into_inner()),
             Some(dl) => {
                 let now = Instant::now();
