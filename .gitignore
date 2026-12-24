@@ -19,6 +19,10 @@ recordings/
 *.log
 try.sh
 .setup-downloads/
+packaging/arch/pkg/
+packaging/arch/src/
+packaging/arch/*.pkg.tar.*
+packaging/debian/*.deb
 
 wine/
 target/
