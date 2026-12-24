@@ -75,9 +75,12 @@ keep_log() {   # $1: the reason, or nothing: taken from the log
   ) 7>>"$k/.lock" 8>&- 9>&-
 }
 # Next to a kept log ($1): where every thread of the app stands, as module+offset. Only while the app still runs. $2: seconds.
+# Linux's own list stands before and after it: which threads have run in between, and what the others wait for.
 stacks_to() {
-  [ -n "${1:-}" ] && [ -f "$H/stacks.exe" ] && [ -n "$(running AppleMusic.exe)" ] || return 0
-  WINEDEBUG=-all timeout "${2:-12}" "$V/env.sh" wine "$H/stacks.exe" AppleMusic.exe AMPLibraryAgent.exe >"${1%.log}.stacks.txt" 2>/dev/null 8>&- 9>&-
+  local p; [ -n "${1:-}" ] && [ -f "$H/stacks.exe" ] && p=$(running AppleMusic.exe) && [ -n "$p" ] || return 0
+  { "$H/hang-watch.sh" --threads "$p"
+    WINEDEBUG=-all timeout "${2:-12}" "$V/env.sh" wine "$H/stacks.exe" $("$H/hang-watch.sh" --locks "$p") AppleMusic.exe AMPLibraryAgent.exe
+    "$H/hang-watch.sh" --threads "$p"; } >"${1%.log}.stacks.txt" 2>/dev/null 8>&- 9>&-
 }
 
 if [ "${1:-}" = "--quit" ]; then

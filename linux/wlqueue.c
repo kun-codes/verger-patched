@@ -1,4 +1,4 @@
-/* libwlqueue.so, loaded into Wine's processes by the start script (LD_PRELOAD). Six things for Wine's Wayland driver:
+/* libwlqueue.so, loaded into Wine's processes by the start script (LD_PRELOAD). Seven things for Wine's Wayland driver:
  *
  * 1. libwayland 1.22 (Ubuntu 24.04) lacks wl_display_create_queue_with_name (added in 1.23). The name is only a debugging label, so
  *    forward to wl_display_create_queue.
@@ -6,8 +6,9 @@
  *    for one scale: on a 100 % screen next to a 150 % one they are half as big again as the desktop's. Offer the driver that protocol
  *    here and answer it with the desktop's own pointer theme, sized for the screen the window is on.
  * 3. Tell the program which scale the desktop gives a window and which screen it is on (message WM_SCALE to the window; wparam: 120 =
- *    100 %, the window's in the low word, the screen's own in the high one; lparam: the screen's pixels, width and height), also when it moves to another screen. Wine itself never announces that;
- *    stubs/amshim/src/screen.rs acts on it.
+ *    100 %, the window's in the low word, the screen's own in the high one, the window's states in the high half; lparam: the screen's
+ *    pixels, width and height), also when it moves to another screen. Wine itself never announces that; stubs/amshim/src/screen.rs acts
+ *    on it. The driver hears of a smaller scale only when the window has its new size (see HOLD_MS).
  * 4. Name the thread that reads the desktop's events ("verger-events"), so that hang-watch.sh finds it at once.
  *
  * 5. The desktop asks a window for a state (maximized, 2560x1440) and holds its old picture until the window has confirmed that with a
@@ -20,6 +21,11 @@
  *    stands still while the music plays on. The desktop returns a picture as soon as the next one has replaced it. One that is still
  *    missing a second later, although the desktop answers, is handed back here as if the desktop had returned it.
  * What 5 and 6 had to do is written to the file named by VERGER_NOTES (time and reason, nothing else).
+ *
+ * 7. The pointer's place. GNOME moves and scales a window for 0.4 s when it comes back from minimised (0.15 s when it is new). A window
+ *    that turns up under a resting pointer is told the pointer's place in the middle of that, up to hundreds of pixels off, and nothing
+ *    more until the mouse moves. When no move has come 0.45 s and 1 s later, ask again: a second wl_pointer is told the place at once.
+ *    The program hears that the place is right (WM_POINTER_PLACE; stubs/amshim/src/folders.rs drops clicks until then).
  *
  * Only calls of winewayland.so and, for 6, libnvidia-egl-wayland.so are looked at; everything else goes through unchanged. No Wayland
  * headers needed. */
@@ -37,8 +43,9 @@
 #include <unistd.h>
 
 #define WM_SCALE (0x8000 + 0x3b0)
-#define WM_STATE_SIZE (0x8000 + 0x3b1)    /* wparam: the states as bits, or 0 and the size until now in the high half; lparam: width | height << 16 in pixels, 0: as the program likes */
+#define WM_STATE_SIZE (0x8000 + 0x3b1)    /* wparam: the states as bits, or 0 and the size until now in the high half; lparam: width | height << 16 in pixels, 0: as the program likes; with states and 0: maximized from now on */
 #define WM_REDRAW (0x8000 + 0x3b2)
+#define WM_POINTER_PLACE (0x8000 + 0x3b3)
 #define FAKE_NAME 0xfffffff0u           /* registry number of the protocol offered here */
 #define DESTROY 1u                      /* WL_MARSHAL_FLAG_DESTROY */
 
@@ -50,7 +57,7 @@ struct cursor_image { uint32_t width, height, hotspot_x, hotspot_y, delay; };
 struct cursor { unsigned count; struct cursor_image **images; char *name; };
 typedef void (*fn)(void);
 
-extern const struct wl_interface wl_callback_interface, wl_registry_interface, wl_compositor_interface, wl_shm_interface, wl_surface_interface;
+extern const struct wl_interface wl_callback_interface, wl_registry_interface, wl_compositor_interface, wl_shm_interface, wl_surface_interface, wl_pointer_interface;
 struct wl_event_queue *wl_display_create_queue(struct wl_display *);
 int wl_display_roundtrip_queue(struct wl_display *, struct wl_event_queue *);
 int wl_display_flush(struct wl_display *);
@@ -87,7 +94,7 @@ __attribute__((constructor)) static void init(void)
 
 /* ---- state, all under one lock ---- */
 struct screen { struct wl_proxy *output, *xdg; uint32_t size, longer; };   /* size: width | height << 16, in pixels; longer: its longer side in the desktop's units */
-struct node { struct node *next; struct wl_proxy *scale_obj; void *surface; double scale; uint32_t told, size, on, own; void (*orig)(void *, struct wl_proxy *, uint32_t); void *hwnd; };
+struct node { struct node *next; struct wl_proxy *scale_obj; void *surface; double scale; uint32_t told, size, on, own, driver, held; int64_t until; void (*orig)(void *, struct wl_proxy *, uint32_t); void *hwnd; };
 static pthread_mutex_t lock = PTHREAD_RECURSIVE_MUTEX_INITIALIZER_NP;   /* loading the theme comes back in here */
 static struct wl_display *display;
 static struct wl_event_queue *driver_queue;   /* read by the driver's own thread, the only one here that may call Wine */
@@ -95,6 +102,7 @@ static struct node *nodes;
 static struct screen screens[16];
 static struct { struct wl_proxy *compositor, *shm; int ready; } g;
 static struct { struct wl_proxy *pointer; void *surface; uint32_t serial, shape; struct wl_proxy *cursor_surface; } p;
+static struct { struct wl_proxy *seat, *pointer, *question; void *data; int64_t since; int asked; } place;    /* since: the pointer came over a window and has not moved */
 static char fake_manager, fake_device;  /* only their addresses are used */
 static int is_fake(const void *o) { return o == &fake_manager || o == &fake_device; }
 
@@ -237,18 +245,28 @@ static void post(void *hwnd, unsigned message, uintptr_t w, intptr_t l, void *dr
     if (real) real(hwnd, message, w, l);
 }
 
+static uint32_t states_of(void *hwnd);
 static void tell(void *hwnd, uint32_t scale, uint32_t own, uint32_t size, void *driver_code)
 {
-    post(hwnd, WM_SCALE, scale | own << 16, size, driver_code);
+    post(hwnd, WM_SCALE, scale | own << 16 | (uintptr_t)states_of(hwnd) << 32, size, driver_code);
 }
 
 /* ---- 5: states the desktop waits for; 6: pictures it does not give back ---- */
 #define FILLS 0x1e6u                    /* maximized, fullscreen, tiled to a side: the desktop alone decides the size */
 #define RESIZING 8u
+#define MAXIMIZED 2u
 struct state { struct wl_proxy *xdg, *top; void *surface, *hwnd; void (*configure)(void *, struct wl_proxy *, uint32_t);
-               void (*size)(void *, struct wl_proxy *, int32_t, int32_t, void *); int w, h; uint32_t bits, was, serial, acked; int64_t at; int tries; };
+               void (*size)(void *, struct wl_proxy *, int32_t, int32_t, void *); int w, h; uint32_t bits, was, serial, acked; int64_t at; int tries, begun, gw, gh; };
 struct picture { struct wl_proxy *buffer; void *surface, *data; void (*release)(void *, struct wl_proxy *); int used, shown; int64_t at; };   /* at: replaced by the next one */
 static struct state states[16];
+static uint32_t states_of(void *hwnd)   /* those that the desktop has named last */
+{
+    uint32_t bits = 0;
+    pthread_mutex_lock(&lock);
+    for (int i = 0; i < 16; i++) if (states[i].top && states[i].hwnd == hwnd) bits = states[i].bits;
+    pthread_mutex_unlock(&lock);
+    return bits;
+}
 static struct { void *surface, *parent; } parts[64];    /* the driver draws into a surface of its own that lies on the window's */
 static int of_window(const void *surface)      /* does it show a real window, not a menu or a list? */
 {
@@ -300,6 +318,32 @@ static void run_on(struct wl_event_queue *queue, fn *listener)
     wl_display_flush(display);
 }
 
+static fn question_listener[11];
+static const int64_t place_after[] = {450, 1000};   /* ms after the pointer came over the window */
+static void ask_place(void)             /* lock held, the driver's thread: nothing can arrive before the listener is there */
+{
+    if (place.question || !place.seat || real_version(place.seat) < 3) return;    /* from version 3 on a wl_pointer can be given back */
+    if ((place.question = call(place.seat, 0, &wl_pointer_interface, real_version(place.seat), (union wl_argument[]){{0}})))
+        real_add_listener(place.question, question_listener, NULL);     /* on the driver's queue, as its seat */
+    wl_display_flush(display);
+}
+static void drop_question(void)         /* lock held, the driver's thread */
+{
+    if (place.question) wl_proxy_marshal_array_flags(place.question, 1, NULL, real_version(place.question), DESTROY, NULL);
+    place.question = NULL;
+}
+
+/* A window that gets a smaller scale: were the driver told at once, its pixels, still those of the old scale, would count as more of the
+ * desktop's units for a moment. From 200 to 100 % the window would be twice as large, stand out of the screen, be pushed back onto the
+ * one it came from, get the old scale again, and so on. So the program changes its size first; the driver hears of the scale when the
+ * new size goes to the desktop, or after HOLD_MS. */
+#define HOLD_MS 1500
+static struct node *held_over(int64_t t)        /* lock held */
+{
+    for (struct node *n = nodes; n; n = n->next) if (n->held && n->until <= t) return n;
+    return NULL;
+}
+static void tell_state(void *surface, void *hwnd, uint32_t scale, void *driver_code);
 static const int64_t patience[] = {300, 1500, 5000};   /* ms after the desktop's question */
 static void on_unanswered(void *data, struct wl_proxy *cb, uint32_t x)     /* the driver's thread */
 {
@@ -318,9 +362,20 @@ static void on_unanswered(void *data, struct wl_proxy *cb, uint32_t x)     /* th
         if (t->acked == t->serial) { call(t->surface, 6, NULL, real_version(t->surface), NULL); wl_display_flush(display); t->serial = 0; }
         else { ask[asks] = t->hwnd; code[asks++] = (void *)t->configure; }
     }
+    if (place.since && place.asked < 2 && now_ms() - place.since >= place_after[place.asked]) { place.asked++; ask_place(); }
     pthread_cond_signal(&wake);
     pthread_mutex_unlock(&lock);
     while (asks--) post(ask[asks], WM_REDRAW, 0, 0, code[asks]);     /* without the lock: Wine takes locks of its own */
+    for (;;)
+    {
+        struct node *n; struct wl_proxy *o; uint32_t scale; void *hwnd, *surface; void (*next)(void *, struct wl_proxy *, uint32_t);
+        pthread_mutex_lock(&lock);
+        if ((n = held_over(now_ms()))) { scale = n->driver = n->held; n->held = 0; o = n->scale_obj; hwnd = n->hwnd; surface = n->surface; next = n->orig; }
+        pthread_mutex_unlock(&lock);
+        if (!n) break;
+        next(hwnd, o, scale);
+        tell_state(surface, hwnd, scale, (void *)next);
+    }
 }
 static fn unanswered_listener[] = {(fn)on_unanswered};
 
@@ -384,6 +439,18 @@ static void *watch(void *unused)        /* sleeps for good while nothing is outs
             if (due <= t) { ask = 1; due = t + 500; }
             if (!next || due < next) next = due;
         }
+        if (place.since && place.asked < 2)
+        {
+            int64_t due = place.since + place_after[place.asked];
+            if (due <= t) { ask = 1; due = t + 500; }
+            if (!next || due < next) next = due;
+        }
+        for (struct node *n = nodes; n; n = n->next) if (n->held)
+        {
+            int64_t due = n->until;
+            if (due <= t) { ask = 1; due = t + 20; }
+            if (!next || due < next) next = due;
+        }
         if (ask) run_on(driver_queue, unanswered_listener);
         if (!next) pthread_cond_wait(&wake, &lock);
         else { struct timespec u = {next / 1000, next % 1000 * 1000000}; pthread_cond_timedwait(&wake, &lock, &u); }
@@ -403,7 +470,7 @@ static void start_watch(void)           /* lock held */
 static uint32_t pixels(int n, uint32_t scale) { return (n * scale + 60) / 120; }
 static void on_configure(void *hwnd, struct wl_proxy *xdg, uint32_t serial)
 {
-    void (*next)(void *, struct wl_proxy *, uint32_t) = NULL; struct state *t; uint32_t was = 0, w = 0, h = 0, scale = 120;
+    void (*next)(void *, struct wl_proxy *, uint32_t) = NULL; struct state *t; uint32_t was = 0, w = 0, h = 0, scale = 120; int begun = 0;
     pthread_mutex_lock(&lock);
     if ((t = state_of(xdg)))
     {
@@ -412,6 +479,7 @@ static void on_configure(void *hwnd, struct wl_proxy *xdg, uint32_t serial)
             for (struct node *n = nodes; n; n = n->next) if (n->surface == t->surface && n->told) scale = n->told;
             was = pixels(t->was & 0xffff, scale) | pixels(t->was >> 16, scale) << 16; w = pixels(t->w, scale); h = pixels(t->h, scale); t->was = 0;
         }
+        begun = t->begun; t->begun = 0;
         if (!t->serial || t->tries > 2) { t->at = now_ms(); t->tries = 0; }
         t->serial = serial; t->acked = 0; next = t->configure;
         if (t->top) t->hwnd = hwnd;
@@ -420,6 +488,7 @@ static void on_configure(void *hwnd, struct wl_proxy *xdg, uint32_t serial)
     pthread_mutex_unlock(&lock);
     if (next) next(hwnd, xdg, serial);
     if (next && was && w < 0x8000 && h < 0x8000) post(hwnd, WM_STATE_SIZE, (uintptr_t)was << 32, w | h << 16, (void *)next);
+    else if (next && begun) post(hwnd, WM_STATE_SIZE, MAXIMIZED, 0, (void *)next);      /* after the driver's own message, so that it is maximized by then */
 }
 struct array { size_t size, alloc; uint32_t *data; };
 static void on_size(void *hwnd, struct wl_proxy *top, int32_t w, int32_t h, void *list)
@@ -432,6 +501,7 @@ static void on_size(void *hwnd, struct wl_proxy *top, int32_t w, int32_t h, void
         for (size_t k = 0; k < a->size / 4; k++) if (a->data[k] < 32) bits |= 1u << a->data[k];
         if (bits & (FILLS | RESIZING)) states[i].was = 0;
         else if ((states[i].bits & FILLS) && states[i].w > 0 && w >= 0 && h >= 0) states[i].was = full;
+        states[i].begun = (bits & MAXIMIZED) && (states[i].begun || !(states[i].bits & MAXIMIZED));
         states[i].w = w; states[i].h = h; states[i].bits = bits; next = states[i].size;
     }
     pthread_mutex_unlock(&lock);
@@ -469,6 +539,12 @@ static void requested(struct wl_proxy *o, uint32_t op, const struct wl_interface
         if (k >= 0) { parts[k].surface = a[1].o; parts[k].parent = a[2].o; }
     }
     else if (r && iface && op == 1 && !strcmp(iface->name, "xdg_toplevel")) { if ((t = state_of(o))) { t->top = r; start_watch(); } }
+    else if (!iface && op == 3 && (t = state_of(o)))     /* the window's size in units */
+    {
+        if (t->gw != a[2].i || t->gh != a[3].i)
+            for (struct node *n = nodes; n; n = n->next) if (n->surface == t->surface && n->held) { n->until = 0; run_on(driver_queue, unanswered_listener); pthread_cond_signal(&wake); }
+        t->gw = a[2].i; t->gh = a[3].i;
+    }
     else if (!iface && op == 4 && (t = state_of(o))) t->acked = a[0].u;
     else if (!iface && op == 6) { for (int i = 0; i < 16; i++) if (states[i].xdg && states[i].surface == o && states[i].acked == states[i].serial) states[i].serial = 0; }
     else if (!iface && op == 1 && (q = picture_of(a[0].o)))     /* attach */
@@ -481,15 +557,18 @@ static void requested(struct wl_proxy *o, uint32_t op, const struct wl_interface
 
 static void on_scale(void *data, struct wl_proxy *o, uint32_t scale)
 {
-    struct node *n; void *hwnd, *surface; uint32_t size, own; void (*next)(void *, struct wl_proxy *, uint32_t);
+    struct node *n; void *hwnd, *surface; uint32_t size, own, held; void (*next)(void *, struct wl_proxy *, uint32_t);
     pthread_mutex_lock(&lock);
     for (n = nodes; n && (n != data || n->scale_obj != o); n = n->next) ;
     if (!n) { pthread_mutex_unlock(&lock); return; }        /* its window's thread has just taken it away */
     size = n->size; own = n->own; hwnd = n->hwnd; surface = n->surface; next = n->orig;
-    n->scale = scale / 120.0; n->told = scale;
+    n->scale = scale / 120.0; n->told = scale; n->held = 0;
+    if (scale < n->driver && size)      /* on a screen already; and the desktop does not decide its size */
+        for (int i = 0; i < 16; i++) if (states[i].top && states[i].surface == surface && states[i].gw && !(states[i].bits & FILLS)) { n->held = scale; n->until = now_ms() + HOLD_MS; pthread_cond_signal(&wake); }
+    if (!(held = n->held)) n->driver = scale;
     if (n->surface == p.surface && p.surface) show_pointer();
     pthread_mutex_unlock(&lock);
-    next(hwnd, o, scale);
+    if (!held) next(hwnd, o, scale);
     tell(hwnd, scale, own, size, (void *)next);
     tell_state(surface, hwnd, scale, (void *)next);
 }
@@ -545,11 +624,42 @@ static void on_enter(void *data, struct wl_proxy *o, uint32_t serial, void *surf
     void *hwnd = NULL; uint32_t scale = 0, size = 0, own = 0;
     pthread_mutex_lock(&lock);
     p.surface = surface; p.serial = serial;
+    drop_question();
+    __atomic_store_n(&place.since, now_ms(), __ATOMIC_RELAXED); place.asked = 0;
+    if (watching) pthread_cond_signal(&wake);
     for (struct node *n = nodes; n; n = n->next) if (n->surface == surface) { hwnd = n->hwnd; scale = n->told; size = n->size; own = n->own; }
     pthread_mutex_unlock(&lock);
     pointer_enter(data, o, serial, surface, x, y);
     if (hwnd && scale) tell(hwnd, scale, own, size, (void *)pointer_enter);   /* again, in case the program was not listening yet */
 }
+
+static void (*pointer_leave)(void *, struct wl_proxy *, uint32_t, void *), (*pointer_frame)(void *, struct wl_proxy *);
+static void (*pointer_motion)(void *, struct wl_proxy *, uint32_t, int32_t, int32_t);
+static void place_known(void)          /* at each move of the mouse: without the lock when there is nothing to do */
+{
+    if (!__atomic_load_n(&place.since, __ATOMIC_RELAXED)) return;
+    pthread_mutex_lock(&lock); __atomic_store_n(&place.since, 0, __ATOMIC_RELAXED); pthread_mutex_unlock(&lock);
+}
+static void on_leave(void *data, struct wl_proxy *o, uint32_t serial, void *surface) { place_known(); pointer_leave(data, o, serial, surface); }
+static void on_motion(void *data, struct wl_proxy *o, uint32_t time, int32_t x, int32_t y) { place_known(); pointer_motion(data, o, time, x, y); }
+static void on_place(void *data, struct wl_proxy *o, uint32_t serial, void *surface, int32_t x, int32_t y)     /* the driver's thread */
+{
+    struct wl_proxy *pointer = NULL; void *hwnd = NULL; (void)data; (void)serial;
+    pthread_mutex_lock(&lock);
+    if (o == place.question)
+    {
+        drop_question();
+        if (place.since && surface == p.surface) { pointer = place.pointer; data = place.data; }
+        for (struct node *n = nodes; n; n = n->next) if (n->surface == surface) hwnd = n->hwnd;
+    }
+    pthread_mutex_unlock(&lock);
+    if (!pointer) return;
+    pointer_motion(data, pointer, 0, x, y);     /* as if the mouse had moved there */
+    if (real_version(pointer) >= 5) pointer_frame(data, pointer);
+    if (hwnd) post(hwnd, WM_POINTER_PLACE, 0, 0, (void *)pointer_motion);
+}
+static void nothing(void) {}
+static fn question_listener[11] = {(fn)on_place, nothing, nothing, nothing, nothing, nothing, nothing, nothing, nothing, nothing, nothing};
 
 int wl_proxy_add_listener(struct wl_proxy *o, fn *impl, void *data)
 {
@@ -612,9 +722,11 @@ int wl_proxy_add_listener(struct wl_proxy *o, fn *impl, void *data)
         if (!strcmp(c, "wl_pointer"))
         {
             static fn copy[16]; memcpy(copy, impl, 9 * sizeof(fn));   /* version 5 to 7: nine events; the driver binds no newer one */
-            extern const struct wl_interface wl_pointer_interface; int k = wl_pointer_interface.event_count;
+            int k = wl_pointer_interface.event_count;
             uint32_t v = real_version(o); if (v >= 8 && k >= 10) copy[9] = impl[9]; if (v >= 9 && k >= 11) copy[10] = impl[10];
             pointer_enter = (void *)impl[0]; copy[0] = (fn)on_enter;
+            pointer_leave = (void *)impl[1]; copy[1] = (fn)on_leave; pointer_motion = (void *)impl[2]; copy[2] = (fn)on_motion; pointer_frame = (void *)impl[5];
+            pthread_mutex_lock(&lock); place.pointer = o; place.data = data; pthread_mutex_unlock(&lock);
             return real_add_listener(o, copy, data);
         }
     }
@@ -625,6 +737,7 @@ static void gone(struct wl_proxy *o)
 {
     pthread_mutex_lock(&lock);
     if (o == p.pointer) p.pointer = NULL;
+    if (o && (o == place.pointer || o == place.seat)) { if (o == place.seat) place.seat = NULL; place.pointer = NULL; __atomic_store_n(&place.since, 0, __ATOMIC_RELAXED); }
     for (int i = 0; i < 16; i++) { if (o && states[i].top == o) { states[i].top = NULL; states[i].serial = 0; states[i].hwnd = NULL; } if (o && states[i].xdg == o) states[i] = (struct state){0}; }
     for (int i = 0; i < 64; i++) if (o && parts[i].surface == (void *)o) parts[i].surface = parts[i].parent = NULL;
     for (int i = 0; i < 64; i++) { if (o && pictures[i].buffer == o) pictures[i] = (struct picture){0}; if (o && pictures[i].surface == o) { pictures[i].surface = NULL; pictures[i].shown = 0; } }
@@ -673,7 +786,9 @@ struct wl_proxy *wl_proxy_marshal_flags(struct wl_proxy *o, uint32_t op, const s
     if (iface && op == 0 && n == 4 && a[0].u == FAKE_NAME && !strcmp(iface->name, "wp_cursor_shape_manager_v1")) return (void *)&fake_manager;
     if (flags & DESTROY) gone(o);
     r = wl_proxy_marshal_array_flags(o, op, iface, ver, flags, a);
-    if (!(flags & DESTROY) && (iface ? op == 1 || op == 2 : op == 1 || op == 4 || op == 6)) requested(o, op, iface, a, r);
+    if (!(flags & DESTROY) && (iface ? op == 1 || op == 2 : op == 1 || op == 3 || op == 4 || op == 6)) requested(o, op, iface, a, r);
+    if (r && iface && op == 0 && n == 1 && !strcmp(iface->name, "wl_pointer") && from_driver(__builtin_return_address(0)))
+    { pthread_mutex_lock(&lock); place.seat = o; pthread_mutex_unlock(&lock); }
     if (r && iface && op == 1 && n == 2 && !strcmp(iface->name, "zxdg_output_v1"))
     {
         pthread_mutex_lock(&lock);

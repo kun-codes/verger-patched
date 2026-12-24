@@ -24,6 +24,17 @@ pub fn parse(text: &str) -> Vec<Entry> {
     }).collect()
 }
 
+/// One value of the container `path`: stored, replaced in its place, or (None) taken out.
+pub fn set(entries: &mut Vec<Entry>, path: &str, key: &str, value: Option<(u32, String)>) {
+    let at = entries.iter().position(|e| e.0 == path && e.1 == key);
+    match (at, value) {
+        (Some(i), Some((t, v))) => (entries[i].2, entries[i].3) = (t, v),
+        (Some(i), None) => { entries.remove(i); }
+        (None, Some((t, v))) => entries.push((path.to_string(), key.to_string(), t, v)),
+        (None, None) => {}
+    }
+}
+
 // The app stores its window's state and place, also while the window is minimised: state 2 and the place -32000, -32000,
 // which is where Windows keeps minimised windows. Ended in that state (a crash, "Force quit"), the next start opened
 // minimised: nothing appeared on the screen. Such a stored state is read as "normal", and its place is left to the app.
@@ -66,6 +77,17 @@ mod tests {
         // a maximised or normal window, also one left of the first monitor, stays as stored
         let kept = vec![e("InitialWindowPositionX", 8, "-1920"), e("InitialWindowPositionY", 8, "0"), e("InitialWindowState", 4, "1")];
         assert_eq!(super::shown(kept.clone()), kept);
+    }
+    #[test]
+    fn one_change_leaves_the_rest() {
+        let e = |p: &str, k: &str, v: &str| (p.to_string(), k.to_string(), 4u32, v.to_string());
+        let mut es = vec![e("L", "a", "1"), e("L/library", "a", "7"), e("L", "b", "2")];
+        super::set(&mut es, "L", "a", Some((12, "x".into())));
+        assert_eq!(es, vec![("L".into(), "a".into(), 12, "x".into()), e("L/library", "a", "7"), e("L", "b", "2")]);
+        super::set(&mut es, "L", "a", None);
+        super::set(&mut es, "L", "missing", None);
+        super::set(&mut es, "L/new", "a", Some((4, "3".into())));
+        assert_eq!(es, vec![e("L/library", "a", "7"), e("L", "b", "2"), e("L/new", "a", "3")]);
     }
     #[test]
     fn round_trip() {

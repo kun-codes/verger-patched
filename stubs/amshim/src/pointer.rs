@@ -82,6 +82,9 @@ unsafe fn hook_attach() {
         let m = GetModuleHandleW(n.as_ptr()) as *mut u8;
         if !m.is_null() { crate::diag::jump(m.add(0x12420), sink_attached as *const ()); }
         patch_xaml_wheel();
+        let n: Vec<u16> = "AMP.Services.dll\0".encode_utf16().collect();
+        let services = GetModuleHandleW(n.as_ptr()) as *mut u8;
+        if !services.is_null() { crate::emptylist::hook(services); }
         crate::artwork::hook();
         crate::scaler::hook();
     });
@@ -93,6 +96,7 @@ unsafe fn patch_xaml_wheel() {
     if m.is_null() { return; }
     patch_xaml_change_view(m);
     crate::artwork::hook_width(m);
+    crate::surfaces::hook(m);
     const NEW: [u8; 5] = [0x31, 0xc0, 0x0f, 0x1f, 0x00];
     let cur = std::slice::from_raw_parts(m.add(SITE), 5);
     if cur == NEW { return; }
@@ -165,10 +169,12 @@ unsafe extern "system" fn hook(code: i32, w: usize, l: isize) -> isize {
     if code == 0 && w == 1 {
         let m = &mut *(l as *mut Msg);
         if m.hwnd == 0 && m.message == crate::dragdrop::WM_DRAG { crate::dragdrop::pump(); m.message = 0; }
-        if m.hwnd != 0 && m.message == crate::screen::WM_SCALE { m.message = 0; crate::screen::changed(m.hwnd, m.wparam as u32, m.lparam as u32); }
+        if m.hwnd != 0 && m.message == crate::screen::WM_SCALE { m.message = 0; crate::screen::changed(m.hwnd, m.wparam as u64, m.lparam as u32); }
         if m.hwnd != 0 && m.message == crate::screen::WM_STATE_SIZE { m.message = 0; crate::screen::state_size(m.hwnd, m.wparam as u32, (m.wparam as u64 >> 32) as u32, m.lparam as u32); }
         if m.hwnd != 0 && m.message == crate::screen::WM_REDRAW { m.message = 0; crate::diag::trace("screen: drawn again for the desktop"); crate::dcomp::redraw(); }
         if m.hwnd == 0 && m.message == WM_CURSOR { apply_cursor(); m.message = 0; }
+        if m.hwnd == 0 && m.message == crate::surfaces::WM_LAST { m.message = 0; crate::surfaces::let_go(); }
+        if m.hwnd != 0 && m.message == crate::screen::WM_POINTER_PLACE { m.message = 0; crate::folders::pointer_known(); }
         if crate::folders::drop_click(m.message) { m.message = 0; }
         if m.hwnd == 0 && m.message == WM_DELIVER {
             let tid = GetCurrentThreadId();
@@ -232,6 +238,8 @@ unsafe extern "system" fn hook(code: i32, w: usize, l: isize) -> isize {
     CallNextHookEx(std::ptr::null_mut(), code, w, l)
 }
 
+/// A message for the hook on another thread.
+pub unsafe fn wake(tid: u32, msg: u32) { ensure_hook(tid); PostThreadMessageW(tid, msg, 0, 0); }
 unsafe fn enable_for_thread() -> i32 { enable_on(GetCurrentThreadId()) }
 unsafe fn enable_on(tid: u32) -> i32 {
     ensure_hook(tid);

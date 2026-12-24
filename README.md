@@ -22,7 +22,8 @@ The Windows app runs in Wine. This is a fork of [Verger](https://github.com/Anno
 - **Crashes:** when the moving cover background or the mini player's background should appear, and two inside Wine: one during track changes, and one that could strike any program thread at random.
 - **No way back after a crash:** Wine kept the dead audio process, so a new start showed only a spinner or an error. Now the app opens and plays again: when you close its "Something went wrong" message, it starts again by itself (if it had run for a minute or more, and not more than twice in ten minutes). A start that stalls is stopped and repeated once, and a stored "minimised" window no longer makes the app open without a window.
 - **Blurry picture:** the app now runs on Wine's Wayland driver and is sharp at fractional scaling, also on Ubuntu 24.04.
-- **Broken downloads:** a lost connection no longer lowers the quality of the song; the download goes on where it stopped.
+- **Broken downloads:** a lost connection no longer lowers the quality of the song; the download goes on where it stopped, and a server that does not answer is asked again instead of 20 seconds of silence.
+- **Lost settings:** a saved setting could be deleted when the app started.
 - **Leftovers on the screen:** the white line around the window, edges of scrolled lists over the title, a line where the side menu was.
 - **Mini player and full-screen player:** cover, lyrics and buttons are drawn.
 - **Growing use of threads and files,** worst with the mini player open.
@@ -42,23 +43,23 @@ Verger lists as working, and this fork does not change: sign-in, library, privat
 Known gaps:
 
 - The audio is not bit-perfect. The app sends everything at one fixed rate, see [Sound quality](#sound-quality).
-- A small box appears after some symbols, such as the © in Settings. Names with emoji can show it too.
+- Coloured emoji need the font that Firefox brings with it: `linux/install.sh` looks for it and makes a copy the app can use. Without Firefox some emoji are drawn in one colour and the rest show as a box, as the newest ones also do with it. Emoji joined from several (a family, for example) appear one after the other in titles. In the search box a sign that is an emoji only on request (☀️, for example) stays in one colour, and a key such as 1️⃣ is a plain digit.
+- Hindi and related scripts, Khmer and Burmese are drawn, but Wine does not put all their signs together the right way.
+- Rare: the app ended in 1 of 55 test runs of fast scrolling through search results, inside `Microsoft.UI.Xaml.dll`. The cause is found and repaired (see [CHANGES.md](CHANGES.md)). The repaired version ended none of 220 such runs. The unrepaired one ended none of a further 60 either, so the count says little; what says more is that the clash behind it, recorded in two of three slowed runs before, was not recorded in two slowed runs after. If the app ends all the same, the start script opens it again.
+- Rare: once in several hundred test starts the app ended right at the start, inside `AMP.Services.dll`. The cause is not known.
+- Whether covers from your own library look coarser than those from the catalogue was not checked.
 - The moving cover background is a blurred, rotating cover without the wave of the original.
-- After you close the mini player, the main window stays minimised until you click it in the dock.
-- With nothing loaded, "Play" in the desktop's media controls shows "Playing" although nothing plays.
-- From Verger's list and not looked at here: animated covers are missing, and dragging quickly along the progress bar can crash the audio process.
-- Menus and the window buttons have a dark box around them where Windows draws a soft shadow.
-- The mouse wheel over "Recently Played" moves that row sideways instead of the page.
+- After you close the mini player, the main window stays minimised until you click it in the dock. That is how the app itself does it.
+- Animated covers are missing. Verger also lists that dragging quickly along the progress bar can crash the audio process; about 55,000 such requests in a test without the app did not.
+- Menus and the window buttons have a dark box around them where Windows draws a soft shadow. Drawing the page behind them was tried and left out: the menus then became hard to read.
 - When the app changes between two lossless rates in the middle of a song, the song can stop early. Seen once, after a broken download; such downloads now go on from the same byte, so this should be rare.
-- Memory use grows while you listen: about 4 MB per song and 3 MB each time the mini player is opened. Closing the app frees it.
+- Memory use can grow: in one stress run about 4 MB per song and 3 MB each time the mini player was opened. In an evening of normal use the audio process went up and down between 626 and 762 MB. The cause is not found; closing the app frees it.
 - The crash inside Wine during a track change was seen once. The patch removes the failure that ended the app. What set it off was probably the stray signal described in the next point.
 - The audio process crashed at a change of song, at the same place on 17 and on 18 December. The cause was found on 19 December: Wine went on signalling an event that Apple's audio library had closed, and the signal hit a thread that was opening a connection. It is repaired (see [CHANGES.md](CHANGES.md)) and no longer happens in a test that crashed in 5 of 12 runs before, but the repair is new in daily use. If the app still says "Something went wrong", perhaps behind its own window, press "Quit" and it starts again. The log of such a crash is kept (see [Usage](#usage)).
-- Sometimes a start stalled without a working window (twice on 18 December, three times in a row on 21 December), a window stopped answering after hours (20 December), or the app hung while closing. In 77 test starts on 21 December 5 had such trouble, of three kinds. Two are repaired (see [CHANGES.md](CHANGES.md)): threads that wait for each other's locks, one case inside Wine, one through this project's shim. In 46 starts after that there was no trouble (the last 36 with both repairs). These counts are too small to prove anything alone, and the two rounds are not strictly comparable: the second one ran on a busier computer, and its last 36 starts with a build that also wrote a trace. The stalls of daily use looked somewhat different from the ones in the test and could not be reproduced; the repair removes the most likely cause of those as well, but that is not proven. One more place in Wine still takes the two locks in the wrong order; whether the app ever gets there was not measured.
+- Sometimes a start stalled without a working window (twice on 18 December, three times in a row on 21 December), a window stopped answering after hours (20 December), or the app hung while closing. In 77 test starts on 21 December 5 had such trouble, of three kinds. Two are repaired (see [CHANGES.md](CHANGES.md)): threads that wait for each other's locks, one case inside Wine, one through this project's shim. In 46 starts after that there was no trouble (the last 36 with both repairs). These counts are too small to prove anything alone, and the two rounds are not strictly comparable: the second one ran on a busier computer, and its last 36 starts with a build that also wrote a trace. The stalls of daily use looked somewhat different from the ones in the test and could not be reproduced; the repair removes the most likely cause of those as well, but that is not proven. A second place in Wine that takes the two locks in the wrong order is repaired as well. A related circle of three locks remains: a test program got there only when several of its threads opened and closed windows without a pause.
 - The third kind, 1 of the 77: the pages were built, but the window never answered. Its cause was found on 24 December and is repaired (see [CHANGES.md](CHANGES.md)).
-- Rare: the app ended in 1 of 55 test runs of fast scrolling through search results, inside `Microsoft.UI.Xaml.dll` while it took a cover from its own store of surfaces. Its cause is not known; the start script opens the app again.
-- Covers from your own library may look coarser than those from the catalogue: they are made small by the app's library process, which is left alone here.
 - The start script notices a stalled start after half a minute to a little over a minute, records where the app's threads stand, and starts again, three starts in all; after the third it tells you to click the icon again. A window that answers is left alone, whatever it shows. `linux/hang-watch.sh`, started by the start script, writes down where the threads wait when the window stops answering later on.
-- A jump within a song was once followed by 23 seconds of silence, until the download request ran into its time limit. Once, after a restart that followed a crash, the first songs were skipped without sound. Neither cause is known.
+- Once, after a restart that followed a crash, the first songs were skipped without sound. The cause is not known.
 
 ## Install
 
@@ -103,7 +104,7 @@ hardware.graphics.enable = true;
 fonts.packages = with pkgs; [ noto-fonts noto-fonts-cjk-sans ];
 ```
 
-**Other distributions**: install the equivalents of `rustup`, the MinGW-w64 cross compiler for x86_64 (gcc, binutils, winpthreads), Python 3 with fontTools, `unzip`, `7z`, `cabextract`, `curl`, `xz`, `pactl`, `zenity` or `kdialog` (for the question when an old copy hangs), Noto fonts, and Wine's runtime libraries (freetype, fontconfig, gnutls, Vulkan loader, Wayland, xkbcommon, PulseAudio, ALSA, Mesa). Then run `./setup.sh --no-deps <msixbundle>`.
+**Other distributions**: install the equivalents of `rustup`, the MinGW-w64 cross compiler for x86_64 (gcc, binutils, winpthreads), Python 3 with fontTools, `nm` (binutils), `unzip`, `7z`, `cabextract`, `curl`, `xz`, `pactl`, `zenity` or `kdialog` (for the question when an old copy hangs), Noto fonts, and Wine's runtime libraries (freetype, fontconfig, gnutls, Vulkan loader, Wayland, xkbcommon, PulseAudio, ALSA, Mesa). Then run `./setup.sh --no-deps <msixbundle>`.
 
 ### 3. Set up the desktop part
 
@@ -150,19 +151,23 @@ linux/start.sh --quit       # stop everything
 
    Then run `systemctl --user restart pipewire pipewire-pulse wireplumber`. All programs then play at 192 kHz. Delete the file to go back.
 
+4. **Level:** "Sound Check" (Settings > Playback) and a volume below 100 % in the app multiply every sample. Songs then sound the same apart from the level, but are not bit-identical. On the other hand a very loud 44.1 kHz song can go over full scale when it is converted to 192 kHz (0.7 dB in a test signal made like a loud master). What is above full scale is cut off unless something after it lowers the level; that last step was not measured. A slightly lower level in the app avoids it.
+5. **Gaps:** when the computer is so busy that the sound runs dry, Wine writes a line with "Underflow" to the log. `grep -c Underflow logs/last-run.log` counts them. If you have gaps, start the app with `PULSE_LATENCY_MSEC=100`: the buffer grows from 25 to 70 ms. Lyrics and video then run about 45 ms further ahead of the sound.
+
 Measured here:
 
 | What | Result |
 | --- | --- |
 | Hi-Res song ("Hotel California") | the app fetched 24-bit/192 kHz ALAC; its spectrum has no cut at 22 or 24 kHz |
-| 44.1 kHz song sent at 192 kHz | unwanted images at about -107 dB or lower |
+| 44.1 kHz song sent at 192 kHz | 0.5 dB down at 19 kHz (2.6 dB before), 8 dB at 20 kHz (7 dB before); unwanted images at about -149 dB for a 1 kHz tone (-103 dB before) and about -98 dB for a 19 kHz tone (the same before) |
+| 192 kHz song with the sound server at 192 kHz, in Apple's player library outside the app | identical, sample by sample, up to the sound server |
 | From the app's output to the DAC, nothing else playing | identical, sample by sample |
 
 ### Quality display
 
 While music plays, the top bar shows what the app is decoding: `ALAC 24/88.2` for a lossless stream, `AAC 256` with a warning sign for a lossy one. After 10 seconds of lossy playback you get one notification; the next one comes only after something lossless has played. It needs GNOME with the AppIndicator extension (Ubuntu has it) and the Python GObject module that `setup.sh` installs. On KDE, which was not tried, expect the symbol with the format in its tooltip. To switch it off, set `VERGER_QUALITY=0` in the environment.
 
-The first 4 to 5 seconds of the first song after a start are AAC, then the app changes to lossless. After a change of song the display can show the old format for up to 3 seconds. Radio is always AAC; it shows no warning.
+The app starts the first song in AAC and changes to lossless after 2 to 5 seconds, because it does not know yet how fast the connection is. This fork remembers how fast the last larger download was. If that was within seven days and at least ten times as fast as the best lossless stream needs, the first song starts lossless (tested with the app's player library, not yet in the app). After a change of song the display can show the old format for up to 3 seconds. Radio is always AAC; it shows no warning.
 
 Logs go to `logs/` and include account traces: read them before sharing. They grow by about 10 MB per hour of playing; only the last two starts are kept. The log of a start that crashed, stalled, or was replaced because its window was frozen is copied to `logs/kept/` (the newest ten stay), for a stall or a freeze with a list of where every thread stood: that is what to attach to a report, after you have read it. When the window stops answering while the app runs, `linux/hang-watch.sh` (started by `linux/start.sh`; it only looks, every 10 seconds) writes such a list to `logs/kept/*-hung.stacks.txt`, and the log of that run next to it after the app has ended; its notes are in `logs/hang-watch.txt`. `./record-audio.sh` saves what the app plays as FLAC in `recordings/`, to check the quality in a spectrum analyzer such as Spek.
 

@@ -109,8 +109,12 @@ unsafe extern "system" fn c_create(o: *mut Obj, name: *mut c_void, disposition: 
     S_OK
 }
 unsafe extern "system" fn c_delete(o: *mut Obj, name: *mut c_void) -> Hr {
+    let c = &*(o as *mut Container);
     let name = hstring_to_string(name);
-    (*(o as *mut Container)).children.lock().unwrap().retain(|(n, _)| !n.eq_ignore_ascii_case(&name));
+    let mut kids = c.children.lock().unwrap();
+    ensure_saved_children(c, &mut kids);
+    for (n, _) in kids.iter().filter(|(n, _)| n.eq_ignore_ascii_case(&name)) { persist::forget(&format!("{}/{n}", c.path)); }
+    kids.retain(|(n, _)| !n.eq_ignore_ascii_case(&name));
     S_OK
 }
 static CONTAINER_VTBL: Vtbl<12> = Vtbl([
@@ -228,12 +232,17 @@ pub(crate) mod persist {
     use std::sync::{Mutex, OnceLock};
 
     const IID_IMAP: Guid = Guid(0x1b0d3570, 0x0877, 0x5ec2, [0x8a, 0x2c, 0x3b, 0x95, 0x39, 0x50, 0x6a, 0xca]);
-    const IID_ITERABLE: Guid = Guid(0xfe2f3d47, 0x5d47, 0x5499, [0x83, 0x74, 0x43, 0x0c, 0x7c, 0xda, 0x02, 0x04]);
     const IID_PROPERTY_VALUE: Guid = Guid(0x4bd682dd, 0x7554, 0x40e9, [0x9a, 0x9b, 0x82, 0x65, 0x4e, 0xde, 0x7e, 0x62]);
     const IID_PV_STATICS: Guid = Guid(0x629bdbc8, 0xd932, 0x4ff4, [0x96, 0xb9, 0x8d, 0x96, 0xc5, 0xc1, 0xe8, 0x58]);
 
     #[link(name = "runtimeobject")]
     extern "system" { fn RoGetActivationFactory(class: *mut c_void, iid: *const Guid, out: *mut *mut Obj) -> Hr; }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn CreateMutexW(attr: *mut c_void, owned: i32, name: *const u16) -> *mut c_void;
+        fn WaitForSingleObject(h: *mut c_void, ms: u32) -> u32;
+        fn ReleaseMutex(h: *mut c_void) -> i32;
+    }
 
     static MAPS: Mutex<Vec<(String, usize)>> = Mutex::new(Vec::new());
     static ORIG: OnceLock<[usize; 3]> = OnceLock::new();
@@ -245,27 +254,96 @@ pub(crate) mod persist {
         Some(dir.join("amshim-settings.txt"))
     }
 
+    /// The app and AMPLibraryAgent.exe keep their settings in the same file, and both write from several threads. So whoever reads
+    /// or writes it holds this mutex. A process that ends while it holds it leaves it free; after two seconds we go on without it.
+    /// The wait is for the outermost lock of a thread only: a change takes it, and so do the parts of the change.
+    struct Lock(*mut c_void);
+    thread_local! { static DEPTH: std::cell::Cell<u32> = const { std::cell::Cell::new(0) }; }
+    impl Drop for Lock { fn drop(&mut self) { if DEPTH.with(|d| { d.set(d.get() - 1); d.get() }) == 0 { unsafe { ReleaseMutex(self.0) }; } } }
+    fn lock() -> Lock {
+        static M: OnceLock<usize> = OnceLock::new();
+        let n: Vec<u16> = "amshim-settings\0".encode_utf16().collect();
+        let m = *M.get_or_init(|| unsafe { CreateMutexW(std::ptr::null_mut(), 0, n.as_ptr()) } as usize) as *mut c_void;
+        // Once it took two seconds, the other process stands still, and the next waits are short until it lets go.
+        static STUCK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if DEPTH.with(|d| { d.set(d.get() + 1); d.get() }) == 1 {
+            let ms = if STUCK.load(std::sync::atomic::Ordering::Relaxed) { 50 } else { 2000 };
+            STUCK.store(unsafe { WaitForSingleObject(m, ms) } == 0x102, std::sync::atomic::Ordering::Relaxed);
+        }
+        Lock(m)
+    }
+    fn stored() -> std::io::Result<Vec<crate::settingsfile::Entry>> {
+        let f = file().ok_or(std::io::ErrorKind::Other)?;
+        let _l = lock();
+        match std::fs::read(f) {
+            Ok(b) => Ok(crate::settingsfile::parse(&String::from_utf8_lossy(&b))),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+            Err(e) => Err(e),
+        }
+    }
+    /// One change goes into the file as it is now, and nothing else in it is touched: a container that nobody has opened yet and a
+    /// value of the other process stay. (Before, every change wrote what this process had open, and the rest was lost. The walk
+    /// over the open sets also never ended when another thread changed one of them: Wine's iterator then refuses to move on.)
+    /// A change that cannot be written (disk full, file open elsewhere) waits here and goes in with the next one.
+    fn edit(change: impl Fn(&mut Vec<crate::settingsfile::Entry>) + Send + 'static) {
+        static WAITING: Mutex<Vec<Box<dyn Fn(&mut Vec<crate::settingsfile::Entry>) + Send>>> = Mutex::new(Vec::new());
+        let _l = lock();
+        let mut waiting = WAITING.lock().unwrap();
+        waiting.push(Box::new(change));
+        let write = || -> std::io::Result<usize> {
+            let f = file().ok_or(std::io::ErrorKind::Other)?;
+            let mut entries = stored()?;
+            for c in waiting.iter() { c(&mut entries); }
+            let tmp = f.with_extension("tmp");
+            std::fs::write(&tmp, crate::settingsfile::format(&entries))?;
+            std::fs::rename(&tmp, &f)?;
+            Ok(entries.len())
+        };
+        match write() {
+            Ok(n) => { waiting.clear(); crate::diag::trace(&format!("ApplicationData saved {n} value(s)")); }
+            Err(e) => crate::diag::trace(&format!("ApplicationData not saved ({e}), {} change(s) wait for the next one", waiting.len())),
+        }
+    }
+    /// The container whose values these are. None for every other PropertySet of the process, and while a container is filled.
+    fn path_of(m: *mut Obj) -> Option<String> {
+        if LOADING.with(|l| l.get()) { return None; }
+        MAPS.lock().unwrap().iter().find(|e| e.1 == m as usize).map(|e| e.0.clone())
+    }
+
     type Insert = unsafe extern "system" fn(*mut Obj, *mut c_void, *mut Obj, *mut u8) -> Hr;
     unsafe extern "system" fn insert(m: *mut Obj, key: *mut c_void, v: *mut Obj, replaced: *mut u8) -> Hr {
-        let hr = std::mem::transmute::<usize, Insert>(ORIG.get().unwrap()[0])(m, key, v, replaced);
-        if hr >= 0 { changed(m); }
+        let real = std::mem::transmute::<usize, Insert>(ORIG.get().unwrap()[0]);
+        let Some(path) = path_of(m) else { return real(m, key, v, replaced) };
+        let _l = lock();
+        let hr = real(m, key, v, replaced);
+        if hr >= 0 { let (k, v) = (hstring_to_string(key), encode(v)); edit(move |e| crate::settingsfile::set(e, &path, &k, v.clone())); }
         hr
     }
     unsafe extern "system" fn remove(m: *mut Obj, key: *mut c_void) -> Hr {
-        let hr = std::mem::transmute::<usize, unsafe extern "system" fn(*mut Obj, *mut c_void) -> Hr>(ORIG.get().unwrap()[1])(m, key);
-        if hr >= 0 { changed(m); }
+        let real = std::mem::transmute::<usize, unsafe extern "system" fn(*mut Obj, *mut c_void) -> Hr>(ORIG.get().unwrap()[1]);
+        let Some(path) = path_of(m) else { return real(m, key) };
+        let _l = lock();
+        let hr = real(m, key);
+        if hr >= 0 { let k = hstring_to_string(key); edit(move |e| crate::settingsfile::set(e, &path, &k, None)); }
         hr
     }
     unsafe extern "system" fn clear(m: *mut Obj) -> Hr {
-        let hr = std::mem::transmute::<usize, unsafe extern "system" fn(*mut Obj) -> Hr>(ORIG.get().unwrap()[2])(m);
-        if hr >= 0 { changed(m); }
+        let real = std::mem::transmute::<usize, unsafe extern "system" fn(*mut Obj) -> Hr>(ORIG.get().unwrap()[2]);
+        let Some(path) = path_of(m) else { return real(m) };
+        let _l = lock();
+        let hr = real(m);
+        if hr >= 0 { edit(move |e| e.retain(|x| x.0 != path)); }
         hr
     }
-
-    pub fn saved_children(path: &str) -> Vec<String> {
-        let Some(text) = file().and_then(|f| std::fs::read_to_string(f).ok()) else { return Vec::new() };
-        crate::settingsfile::child_names(&crate::settingsfile::parse(&text), path)
+    /// The container is deleted: its values and those of the containers in it go, and an object of it still in use is no longer stored.
+    pub fn forget(path: &str) {
+        let path = path.to_string();
+        let gone = move |p: &str| p.strip_prefix(path.as_str()).map_or(false, |r| r.is_empty() || r.starts_with('/'));
+        MAPS.lock().unwrap().retain(|e| !gone(&e.0));
+        edit(move |e| e.retain(|x| !gone(&x.0)));
     }
+
+    pub fn saved_children(path: &str) -> Vec<String> { crate::settingsfile::child_names(&stored().unwrap_or_default(), path) }
 
     pub unsafe fn attach(path: &str, values: *mut Obj) {
         let map = qi(values, &IID_IMAP);
@@ -279,9 +357,8 @@ pub(crate) mod persist {
             o
         });
         MAPS.lock().unwrap().push((path.to_string(), map as usize));
-        let Some(text) = file().and_then(|f| std::fs::read_to_string(f).ok()) else { return };
         LOADING.with(|l| l.set(true));
-        for (_, k, t, v) in crate::settingsfile::shown(crate::settingsfile::parse(&text)).into_iter().filter(|e| e.0 == path) {
+        for (_, k, t, v) in crate::settingsfile::shown(stored().unwrap_or_default()).into_iter().filter(|e| e.0 == path) {
             let value = decode(t, &v);
             if value.is_null() { continue; }
             let mut replaced = 0u8;
@@ -290,43 +367,6 @@ pub(crate) mod persist {
         }
         LOADING.with(|l| l.set(false));
         crate::diag::trace(&format!("ApplicationData {path}: settings loaded"));
-    }
-
-    unsafe fn changed(m: *mut Obj) {
-        if LOADING.with(|l| l.get()) { return; }
-        let maps = MAPS.lock().unwrap().clone();
-        if !maps.iter().any(|e| e.1 == m as usize) { return; }
-        let mut entries = Vec::new();
-        for (path, map) in maps {
-            let it = qi(map as *mut Obj, &IID_ITERABLE);
-            if it.is_null() { continue; }
-            let mut cur = std::ptr::null_mut();
-            slot::<unsafe extern "system" fn(*mut Obj, *mut *mut Obj) -> Hr>(it, 6)(it, &mut cur);
-            release(it);
-            if cur.is_null() { continue; }
-            loop {
-                let mut has = 0u8;
-                slot::<unsafe extern "system" fn(*mut Obj, *mut u8) -> Hr>(cur, 7)(cur, &mut has);
-                if has == 0 { break; }
-                let mut kvp = std::ptr::null_mut();
-                slot::<unsafe extern "system" fn(*mut Obj, *mut *mut Obj) -> Hr>(cur, 6)(cur, &mut kvp);
-                if !kvp.is_null() {
-                    let (mut k, mut v) = (std::ptr::null_mut(), std::ptr::null_mut());
-                    slot::<unsafe extern "system" fn(*mut Obj, *mut *mut c_void) -> Hr>(kvp, 6)(kvp, &mut k);
-                    slot::<unsafe extern "system" fn(*mut Obj, *mut *mut Obj) -> Hr>(kvp, 7)(kvp, &mut v);
-                    if let Some((t, text)) = encode(v) { entries.push((path.clone(), hstring_to_string(k), t, text)); }
-                    if !k.is_null() { WindowsDeleteString(k); }
-                    if !v.is_null() { release(v); }
-                    release(kvp);
-                }
-                slot::<unsafe extern "system" fn(*mut Obj, *mut u8) -> Hr>(cur, 8)(cur, &mut has);
-            }
-            release(cur);
-        }
-        let Some(f) = file() else { return };
-        let tmp = f.with_extension("tmp");
-        if std::fs::write(&tmp, crate::settingsfile::format(&entries)).is_ok() { let _ = std::fs::rename(&tmp, &f); }
-        crate::diag::trace(&format!("ApplicationData saved {} value(s)", entries.len()));
     }
 
     unsafe fn get<T: Default>(pv: *mut Obj, s: usize) -> T {

@@ -178,10 +178,15 @@ static PARTNER_VTBL: Vtbl<16> = Vtbl([
 
 static SHARED: std::sync::Mutex<Vec<(usize, usize)>> = std::sync::Mutex::new(Vec::new());
 
+/// Textures kept for a shared handle, clear areas: for the count when a window closes.
+pub fn kept() -> (usize, usize) { (SHARED.lock().unwrap().len(), GUARDS.lock().unwrap().len()) }
+pub unsafe fn last_handle(h: usize) -> bool {
+    let mut info = [0u32; 14];
+    NtQueryObject(h as *mut c_void, 0, info.as_mut_ptr() as _, 56, std::ptr::null_mut()) >= 0 && info[2] <= 1
+}
 unsafe fn prune_shared(list: &mut Vec<(usize, usize)>) {
     list.retain(|&(dup, r)| {
-        let mut info = [0u32; 14];
-        let alive = NtQueryObject(dup as *mut c_void, 0, info.as_mut_ptr() as _, 56, std::ptr::null_mut()) < 0 || info[2] > 1;
+        let alive = !last_handle(dup);
         if !alive { CloseHandle(dup as *mut c_void); release(r as *mut Obj); }
         alive
     });

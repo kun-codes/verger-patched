@@ -2,6 +2,7 @@
 *.zip
 bundle/
 app/
+app.new/
 manifest.xml
 manifest_classes.reg
 imports.txt
@@ -25,6 +26,7 @@ packaging/arch/*.pkg.tar.*
 packaging/debian/*.deb
 
 wine/
+wine.new/
 target/
 __pycache__/
 *.dll

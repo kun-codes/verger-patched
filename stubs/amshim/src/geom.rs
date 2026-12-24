@@ -210,31 +210,9 @@ pub fn scissor(clip: Option<[f32; 4]>, w: u32, h: u32) -> [i32; 4] {
     [l, t, (c[2].round() as i32).clamp(l, w), (c[3].round() as i32).clamp(t, h)]
 }
 
-/// Where a window goes when its scale (`old` to `new` DPI) or its screen changes. On the same screen it keeps its size to the eye. On
-/// another one it takes the same part of the screen, at the same relative place: `part` is that screen's size over the old one's in the
-/// desktop's units, as (number, of).
-pub fn on_screen(r: [i32; 4], from: [i32; 4], to: [i32; 4], old: u32, new: u32, part: (i64, i64)) -> [i32; 4] {
-    let ratio = |v: i32, n: i64, d: i64| (2 * v as i64 * n + d).div_euclid(2 * d) as i32;
-    let len = |a: usize| ratio(r[a + 2] - r[a], new as i64 * part.0, old as i64 * part.1);
-    if from == to { return [r[0], r[1], r[0] + len(0), r[1] + len(1)]; }
-    let one = |a: usize| {
-        let (whole, free) = (to[a + 2] - to[a], from[a + 2] - from[a] - (r[a + 2] - r[a]));
-        let l = len(a).min(whole);
-        let at = if free > 0 { ratio(r[a] - from[a], (whole - l) as i64, free as i64) } else { 0 };
-        (to[a] + at.clamp(0, whole - l), l)
-    };
-    let (x, y) = (one(0), one(1));
-    [x.0, y.0, x.0 + x.1, y.0 + y.1]
-}
-
-/// A screen's size over another's in the desktop's units (pixels / scale), by the side that is the tighter one; (1, 1) without the scales.
-pub fn part_of(from: [i32; 4], from_scale: u32, to: [i32; 4], to_scale: u32) -> (i64, i64) {
-    if from_scale == 0 || to_scale == 0 { return (1, 1); }
-    let side = |a: usize| ((to[a + 2] - to[a]) as i64 * from_scale as i64, (from[a + 2] - from[a]) as i64 * to_scale as i64);
-    let (w, h) = (side(0), side(1));
-    if w.1 <= 0 || h.1 <= 0 || w.0 <= 0 || h.0 <= 0 { return (1, 1); }
-    if w.0 * h.1 <= h.0 * w.1 { w } else { h }
-}
+/// Does the window cover the whole screen? Wine takes such a window for a full-screen one, and tells the desktop so: it then has no
+/// place and no size of its own any more, and its maximize button does nothing.
+pub fn covers(r: &[i32; 4], s: &[i32; 4]) -> bool { r[0] <= s[0] && r[1] <= s[1] && r[2] >= s[2] && r[3] >= s[3] }
 
 /// Frames a second to draw at on a screen with this refresh rate: the rate itself, or an even part of it where it is very high.
 pub fn rate_for(refresh: u32) -> u32 {
@@ -412,35 +390,12 @@ mod tests {
     }
 
     #[test]
-    fn window_changes_screen() {
-        let (big, small) = ([0, 0, 3840, 2160], [3840, 0, 5760, 1080]);
-        let (there, back) = (part_of(big, 180, small, 120), part_of(small, 120, big, 180));
-        assert_eq!((there.0 * 4, back.0 * 3), (there.1 * 3, back.1 * 4));   // 1920 of 2560 and the other way round
-        assert_eq!(on_screen([300, 150, 1800, 1200], big, small, 144, 96, there), [3990, 75, 4740, 600]);
-        assert_eq!(on_screen([3990, 75, 4740, 600], small, big, 96, 144, back), [300, 150, 1800, 1200]);
-        assert_eq!(on_screen([-50, -20, 3840, 2160], big, small, 144, 96, there), [3840, 0, 5760, 1080]);   // larger than the screen
-        assert_eq!(on_screen([3000, 1800, 3900, 2700], big, small, 144, 96, there), [5310, 630, 5760, 1080]);   // hangs over the edge
-        assert_eq!(on_screen([0, 0, 100, 100], big, [-1920, -300, 0, 780], 144, 96, there), [-1920, -300, -1870, -250]);
-        assert_eq!(on_screen([0, 0, 1500, 900], big, small, 144, 96, part_of(big, 0, small, 120)), [3840, 0, 4840, 600]);   // scales not known
-        assert_eq!(part_of(big, 180, [0, 0, 1080, 1920], 120), (1080 * 180, 3840 * 120));   // a turned screen: its narrow side
-    }
-
-    #[test]
     fn rates() {
         for (screen, frames) in [(60, 60), (75, 75), (120, 120), (144, 144), (165, 165), (240, 120), (360, 120), (480, 160), (0, 60), (1, 60), (5000, 60)] {
             assert_eq!(rate_for(screen), frames, "{screen}");
         }
     }
 
-    #[test] fn a_window_there_and_back() {
-        let (big, small) = ([0, 0, 3840, 2160], [3840, 0, 5760, 1080]);
-        // the scale is named before the screen, both ways
-        let a = on_screen([0, 0, 2880, 1620], big, big, 144, 96, (1, 1));
-        let b = on_screen(a, big, small, 96, 96, part_of(big, 180, small, 120));
-        assert_eq!((a, b), ([0, 0, 1920, 1080], [3840, 0, 5280, 810]));
-        let c = on_screen(b, small, small, 96, 144, (1, 1));
-        assert_eq!((c, on_screen(c, small, big, 144, 144, part_of(small, 120, big, 180))), ([3840, 0, 6000, 1215], [0, 0, 2880, 1620]));
-    }
     #[test] fn finds_the_number_of_the_call() {
         let mut b = [0x48, 0x83, 0xec, 0x28, 0xba, 6, 0, 0, 0, 0xff, 0x15, 0x19, 0x56, 0x0c, 0, 0x48, 0x98, 0x48, 0x83, 0xc4, 0x28, 0xc3];
         assert_eq!(call_hwnd_code(&b), Some(6));

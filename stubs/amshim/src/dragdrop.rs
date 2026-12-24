@@ -399,9 +399,10 @@ pub const WM_DRAG: u32 = 0x8000 + 0x3a2;
 static QUEUE: Mutex<Vec<(bool, [i32; 2])>> = Mutex::new(Vec::new());
 
 pub unsafe fn pointer(flags: u32, pt: [i32; 2]) {
-    let Some(h) = MANAGERS.lock().unwrap().first().map(|e| e.0) else { return };
+    // A window that was closed has no thread any more: a drag that waited for it never ended and swallowed every click.
+    let Some(t) = MANAGERS.lock().unwrap().iter().map(|e| GetWindowThreadProcessId(e.0, std::ptr::null_mut())).find(|t| *t != 0) else { return };
     QUEUE.lock().unwrap().push((flags & 4 == 0, pt));
-    PostThreadMessageW(GetWindowThreadProcessId(h, std::ptr::null_mut()), WM_DRAG, 0, 0);
+    PostThreadMessageW(t, WM_DRAG, 0, 0);
 }
 
 pub unsafe fn pump() {

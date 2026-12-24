@@ -235,7 +235,24 @@ static void WINAPI my_Sleep(DWORD ms)
                                          __builtin_return_address(0), &m) && m == GetModuleHandleW(L"dnssd.dll")) ms = 250;
     real_Sleep(ms);
 }
+/* The sample rate converter of the sound library. A sound server with a fixed rate gets every song converted to that rate, and
+   CoreAudioToolbox does it. The library has a scale of its own for the quality (0 to 127), takes 64 unless the program asks for
+   more, and the player never asks. At 64 a 44.1 kHz song is 0.1 dB down at 17.0 kHz and 2.6 dB at 19 kHz, and mirror images of
+   it stand above 24 kHz. So ask for the best, with the library's public property. This has to come after the player has set up
+   the queue, because switching on the time pitch unit takes the value back; the player primes every queue before it starts it.
+   A song that has the rate of the sound server meets no converter and stays as it is, sample by sample. */
+static int WINAPI my_AudioQueuePrime(void *queue, UINT32 frames, UINT32 *prepared)
+{
+    enum { ALGORITHM = 0x73726361 /* srca */, QUALITY = 0x73726371 /* srcq */ };
+    static const UINT32 mastering = 0x62617473 /* bats */, best = 127;
+    HMODULE lib = GetModuleHandleW(L"CoreAudioToolbox.dll");
+    int (WINAPI *prime)(void *, UINT32, UINT32 *) = (void *)GetProcAddress(lib, "AudioQueuePrime");
+    int (WINAPI *set)(void *, UINT32, const void *, UINT32) = (void *)GetProcAddress(lib, "AudioQueueSetProperty");
+    if (set) { set(queue, ALGORITHM, &mastering, sizeof(mastering)); set(queue, QUALITY, &best, sizeof(best)); }
+    return prime(queue, frames, prepared);
+}
 static struct { const char *name; void *fn; } fixes[] = {
+    {"AudioQueuePrime", (void *)my_AudioQueuePrime},
     {"RoTransformError", (void *)my_RoTransformError},
     {"RoClearError", (void *)my_RoClearError},
     {"RoGetMatchingRestrictedErrorInfo", (void *)my_RoGetMatchingRestrictedErrorInfo},

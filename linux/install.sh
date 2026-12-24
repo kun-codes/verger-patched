@@ -30,7 +30,7 @@ done
 [[ "$V" != *[\"\`\$\\%:]* ]] || die "the folder's path contains one of \" \` \$ \\ % : and a launcher cannot hold that; move it"
 export WINEDEBUG=-all
 reg() { "$V/env.sh" wine reg "$@" /f >/dev/null 2>&1; }
-FONTS='HKLM\Software\Microsoft\Windows NT\CurrentVersion\Fonts' FONTDIR="$V/prefix/drive_c/windows/Fonts"
+FONTS='HKLM\Software\Microsoft\Windows NT\CurrentVersion\Fonts' FONTDIR="$V/prefix/drive_c/windows/Fonts" EMOJI=verger-emoji.ttf
 declare -A ICONS=([Segoe Fluent Icons]=verger-fluent.ttf [Segoe MDL2 Assets]=verger-mdl2.ttf) REAL=([Segoe Fluent Icons]=SegoeIcons.ttf [Segoe MDL2 Assets]=segmdl2.ttf)
 has() { "$V/env.sh" wine reg query "$FONTS" /v "$1 (TrueType)" 2>/dev/null | tr -d '\r' | sed -n 's/.*REG_SZ *//p'; }   # the file of a font, if there is one
 
@@ -41,6 +41,8 @@ if [ $UNDO = 1 ]; then
     if [ "$(has "$n")" = "${ICONS[$n]}" ]; then reg delete "$FONTS" /v "$n (TrueType)" || true; fi
     rm -f "$FONTDIR/${ICONS[$n]}"
   done
+  reg delete "$FONTS" /v 'Verger Emoji (TrueType)' || true
+  rm -f "$FONTDIR/$EMOJI"
   "$H/set-frame.sh" --undo
   "$V/env.sh" wineserver -k || true; "$V/env.sh" wineserver -w
   for f in "$WINEDLLS"/{ntdll,rpcrt4}.dll "$WINESOS/winewayland.so"; do [ ! -f "$f.orig" ] || mv -f "$f.orig" "$f"; done
@@ -51,7 +53,7 @@ fi
 
 echo "==> helpers"
 x86_64-w64-mingw32-gcc -O2 -s -mwindows -o "$H/alive.exe" "$H/alive.c"
-x86_64-w64-mingw32-gcc -O2 -s -o "$H/stacks.exe" "$H/stacks.c" -ldbghelp -lpsapi
+x86_64-w64-mingw32-gcc -O2 -s -o "$H/stacks.exe" "$H/stacks.c" -ldbghelp -lpsapi -lntdll
 lib() {   # lib <name> <more for the compiler>
   local n="$1"; shift; cc -O2 -s -shared -fPIC -o "$H/lib$n.so.new" "$H/$n.c" "$@" && mv -f "$H/lib$n.so.new" "$H/lib$n.so"
 }
@@ -69,7 +71,7 @@ patch() {   # patch <file> <script>; the first file stays as .orig, and a Wine f
   elif [ -f "$f.orig" ] && python3 -I "$H/winefix/$2" "$f.orig" "$f.new" >/dev/null && same "$f" "$f.orig"; then
     cmp -s "$f.new" "$f" && { rm -f "$f.new"; echo "$n: patched already"; return; }   # else: the patch has changed since then
   else rm -f "$f.new"; echo "$n: left as it is, this Wine build is not the one the patch was made for"; return; fi
-  chmod --reference="$f.orig" "$f.new"; mv -f "$f.new" "$f"
+  chmod --reference="$f.orig" "$f.new"; mv -f "$f.new" "$f"; echo "$n: patched"
 }
 patch "$WINEDLLS/ntdll.dll" ntfix.py
 patch "$WINEDLLS/rpcrt4.dll" rpcfix.py
@@ -95,6 +97,14 @@ if t=$(mktemp -d) && python3 "$H/icons.py" "$t" >/dev/null && mkdir -p "$FONTDIR
     cp "$t/${ICONS[$n]}" "$FONTDIR/" && reg add "$FONTS" /v "$n (TrueType)" /t REG_SZ /d "${ICONS[$n]}" || echo "$n: could not be added"
   done
 else echo "the icon font could not be made (fontTools missing?); some buttons stay without a sign"; fi
+[ -z "${t:-}" ] || rm -rf "$t"
+
+echo "==> coloured emoji"
+if t=$(mktemp -d) && python3 "$H/emoji.py" "$t/$EMOJI"; then
+  mkdir -p "$FONTDIR"
+  { cp "$t/$EMOJI" "$FONTDIR/" && reg add "$FONTS" /v 'Verger Emoji (TrueType)' /t REG_SZ /d "$EMOJI"; } || echo "the emoji font could not be added"
+elif [ -f "$FONTDIR/$EMOJI" ]; then echo "the emoji font of the last time stays"
+else echo "emoji stay without colour, or a box"; fi
 [ -z "${t:-}" ] || rm -rf "$t"
 "$V/env.sh" wineserver -w
 

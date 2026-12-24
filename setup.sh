@@ -117,8 +117,9 @@ rustup target add x86_64-pc-windows-gnu
 say "Wine 11.18 staging-tkg"
 if [ ! -x wine/bin/wine ]; then
   get "$WINE_URL" wine.tar.xz "$WINE_SHA"
-  rm -rf wine && mkdir wine
-  tar xf "$DL/wine.tar.xz" -C wine --strip-components=1
+  rm -rf wine wine.new && mkdir wine.new   # renamed at the end: an interrupted run leaves no half Wine that looks finished
+  tar xf "$DL/wine.tar.xz" -C wine.new --strip-components=1
+  mv wine.new wine
 fi
 [ -d wine/include/wine/windows ] || die "wine/include/wine/windows missing: this Wine has no headers"
 wine/bin/wine --version
@@ -131,9 +132,10 @@ if [ -n "$BUNDLE" ]; then
   [ -f "$BUNDLE" ] || die "$BUNDLE not found: pass the path of your AppleMusic.msixbundle, see the README"
 fi
 if [ -n "$BUNDLE" ] && [ "$(appver)" != "$(unzip -p "$BUNDLE" AppxMetadata/AppxBundleManifest.xml | identver)" ]; then
-  rm -rf bundle app
+  rm -rf bundle app app.new
   unzip -q "$BUNDLE" -d bundle
-  unzip -q bundle/MusicPackage_*_x64.msix -d app
+  unzip -q bundle/MusicPackage_*_x64.msix -d app.new
+  mv app.new app
 fi
 v=$(appver)
 echo "version $v"

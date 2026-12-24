@@ -122,7 +122,11 @@ mod win {
 
     #[repr(C)]
     struct Com<T> { vt: *const *const (), refs: AtomicU32, d: T }
+    /// With AMSHIM_TRACE: how many objects of each kind live; written when a window's target goes, to see what a window leaves behind.
+    static LIVE: Mutex<std::collections::BTreeMap<&'static str, i64>> = Mutex::new(std::collections::BTreeMap::new());
+    fn count<T>(by: i64) { if crate::diag::tracing() { *LIVE.lock().unwrap().entry(std::any::type_name::<T>().rsplit("::").next().unwrap_or("")).or_insert(0) += by; } }
     fn new_com<T, const N: usize>(vt: &'static Vtbl<N>, d: T) -> *mut Obj {
+        count::<T>(1);
         Box::into_raw(Box::new(Com { vt: vt.0.as_ptr(), refs: AtomicU32::new(1), d })) as *mut Obj
     }
     unsafe fn data<'a, T>(o: *mut Obj) -> &'a T { &(*(o as *mut Com<T>)).d }
@@ -130,7 +134,7 @@ mod win {
     unsafe extern "system" fn c_addref<T>(o: *mut Obj) -> u32 { (*(o as *mut Com<T>)).refs.fetch_add(1, Ordering::Relaxed) + 1 }
     unsafe extern "system" fn c_release<T>(o: *mut Obj) -> u32 {
         let n = (*(o as *mut Com<T>)).refs.fetch_sub(1, Ordering::AcqRel) - 1;
-        if n == 0 { let _dl = crate::d2d::D2dLock::new(); drop(Box::from_raw(o as *mut Com<T>)); }
+        if n == 0 { let _dl = crate::d2d::D2dLock::new(); drop(Box::from_raw(o as *mut Com<T>)); count::<T>(-1); }
         n
     }
     unsafe fn answer(o: *mut Obj, out: *mut *mut Obj) -> Hr {
@@ -480,6 +484,13 @@ mod win {
             list.retain(|&t| t != o as usize);
             let t = Box::from_raw(o as *mut Com<Target>);
             if t.d.handle != 0 { PORTALS.lock().unwrap().retain(|e| e.0 != o as usize); }
+            let hwnd = t.d.hwnd;
+            drop(t);
+            count::<Target>(-1);
+            if hwnd != 0 && crate::diag::tracing() {
+                let left = LIVE.lock().unwrap().clone();
+                trace(&format!("window {hwnd:#x} gone, left: {left:?}, shared and clear areas {:?}, commit events {}", crate::d3d::kept(), COMMIT_EVENTS.lock().unwrap().len()));
+            }
         }
         n
     }
@@ -652,7 +663,8 @@ mod win {
     }
 
     static FRAMES: AtomicUsize = AtomicUsize::new(0);
-    static COMMIT_EVENTS: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+    /// (event, whether it is our own copy of the handle)
+    static COMMIT_EVENTS: Mutex<Vec<(usize, bool)>> = Mutex::new(Vec::new());
     /// Composes and presents the windows; with `only`, just those that show this surface.
     unsafe fn show_targets(list: &[usize], only: Option<*mut Obj>) {
         let shows = |t: &Target| {
@@ -680,7 +692,7 @@ mod win {
         show_targets(&list, None);
         FRAMES.fetch_add(1, Ordering::Relaxed);
         crate::diag::HEARTBEAT.fetch_add(1, Ordering::Relaxed);
-        for &e in COMMIT_EVENTS.lock().unwrap().iter() { SetEvent(e as *mut c_void); }
+        for &(e, _) in COMMIT_EVENTS.lock().unwrap().iter() { SetEvent(e as *mut c_void); }
         S_OK
     }
     unsafe extern "system" fn d_set_commit_event(_: *mut Obj, e: *mut c_void) -> Hr {
@@ -688,8 +700,12 @@ mod win {
         if !e.is_null() {
             let mut d = std::ptr::null_mut();
             DuplicateHandle(GetCurrentProcess(), e, GetCurrentProcess(), &mut d, 0, 0, 2);
-            if d.is_null() { d = e; }
-            COMMIT_EVENTS.lock().unwrap().push(d as usize);
+            let own = !d.is_null();
+            if !own { d = e; }
+            let mut list = COMMIT_EVENTS.lock().unwrap();
+            list.retain(|&(e, own)| { let gone = own && crate::d3d::last_handle(e); if gone { CloseHandle(e as *mut c_void); } !gone });
+            list.push((d as usize, own));
+            drop(list);
             SetEvent(d);
         }
         S_OK

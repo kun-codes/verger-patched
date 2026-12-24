@@ -750,7 +750,7 @@ unsafe extern "system" fn f_send(o: *mut Obj, req: *mut Obj, out: *mut *mut Obj)
     std::thread::spawn(move || {
         let (opp, reqp) = (opp, reqp);
         mta();
-        let r = transfer(&s).map(|t| {
+        let r = transfer(&s, || unsafe { d::<Op, 0>(opp.0).st.lock().unwrap().status == 0 }).map(|t| {
             let (content_h, msg_h): (Vec<_>, Vec<_>) = t.headers.into_iter().partition(|(n, _)| hc::is_content_header(n));
             let version = match t.version.as_str() { "1.0" => 1, "2" | "2.0" => 3, _ => 2 };
             Res::Obj(P(new_response(t.status as i32, version, t.reason, new_content_body(t.body, content_h), msg_h, reqp.0)))
@@ -820,6 +820,7 @@ extern "system" {
     fn WinHttpConnect(s: *mut c_void, host: *const u16, port: u16, r: u32) -> *mut c_void;
     fn WinHttpOpenRequest(c: *mut c_void, verb: *const u16, path: *const u16, ver: *const u16, referrer: *const u16, accept: *const *const u16, flags: u32) -> *mut c_void;
     fn WinHttpSetOption(h: *mut c_void, opt: u32, buf: *const c_void, len: u32) -> i32;
+    fn WinHttpSetTimeouts(h: *mut c_void, resolve: i32, connect: i32, send: i32, receive: i32) -> i32;
     fn WinHttpAddRequestHeaders(h: *mut c_void, hdr: *const u16, len: u32, flags: u32) -> i32;
     fn WinHttpSendRequest(h: *mut c_void, hdr: *const u16, hlen: u32, opt: *const c_void, olen: u32, total: u32, ctx: usize) -> i32;
     fn WinHttpReceiveResponse(h: *mut c_void, r: *mut c_void) -> i32;
@@ -836,7 +837,29 @@ impl Drop for H { fn drop(&mut self) { if !self.0.is_null() { unsafe { WinHttpCl
 unsafe fn last_hr() -> Hr { (0x8007_0000u32 | GetLastError() & 0xffff) as i32 }
 
 type Opened = (H, H, (String, u16, String, Vec<(String, String)>));
-unsafe fn open(s: &Outgoing) -> Result<Opened, Hr> {
+const CONNECT_MS: i32 = 4_000;
+const HANDSHAKE_MS: u64 = 6_000;
+const SEND_MS: i32 = 30_000;
+const RECEIVE_MS: i32 = 30_000;
+const STALL_MS: i32 = 10_000;
+
+// Wine tries one address of the server for 20 s and gives up; the player is silent for as long. A GET without a body can be sent
+// again without harm, so its tries are short, each looks the name up anew, and together they take no longer than the one try did.
+unsafe fn open(s: &Outgoing, wanted: impl Fn() -> bool) -> Result<Opened, Hr> {
+    let get = s.method == "GET" && s.body.is_empty();
+    let start = std::time::Instant::now();
+    let mut tries = 0;
+    loop {
+        let t = std::time::Instant::now();
+        let handshake = if tries == 0 { HANDSHAKE_MS } else { 21_000u64.saturating_sub(start.elapsed().as_millis() as u64).max(HANDSHAKE_MS) };
+        let r = open_once(s, get.then_some(handshake as u32));
+        let Err(hr) = r else { return r };
+        tries += 1;
+        if !get || !wanted() || !hc::send_again(hr, tries, t.elapsed().as_millis() as u64, start.elapsed().as_millis() as u64) { return Err(hr); }
+        crate::diag::trace(&format!("http: GET {} no answer ({hr:#x}), try {} after {:.1} s", s.url.split('?').next().unwrap_or(""), tries + 1, start.elapsed().as_secs_f32()));
+    }
+}
+unsafe fn open_once(s: &Outgoing, handshake: Option<u32>) -> Result<Opened, Hr> {
     static SESSION: OnceLock<usize> = OnceLock::new();
     let session = *SESSION.get_or_init(|| WinHttpOpen(w("Mozilla/5.0").as_ptr(), 0, std::ptr::null(), std::ptr::null(), 0) as usize) as *mut c_void;
     if session.is_null() { return Err(last_hr()); }
@@ -851,8 +874,12 @@ unsafe fn open(s: &Outgoing) -> Result<Opened, Hr> {
         .filter(|(n, _)| !n.eq_ignore_ascii_case("Host") && !n.eq_ignore_ascii_case("Content-Length") && !(s.decompress && n.eq_ignore_ascii_case("Accept-Encoding")))
         .map(|(n, v)| format!("{n}: {v}\r\n")).collect();
     if !hdrs.is_empty() && WinHttpAddRequestHeaders(req.0, w(&hdrs).as_ptr(), u32::MAX, 0x2000_0000 | 0x8000_0000) == 0 { return Err(last_hr()); }
+    // The limit for the response also holds for each answer of the TLS handshake, which is part of sending.
+    let limit = |ms: u32| WinHttpSetOption(req.0, 7, &ms as *const u32 as *const c_void, 4);
+    if let Some(ms) = handshake { WinHttpSetTimeouts(req.0, 0, CONNECT_MS, SEND_MS, RECEIVE_MS); limit(ms); }
     let n = s.body.len() as u32;
     if WinHttpSendRequest(req.0, std::ptr::null(), 0, s.body.as_ptr() as *const c_void, n, n, 0) == 0 { return Err(last_hr()); }
+    if handshake.is_some() { limit(u32::MAX); } // Wine's default, 21 s
     if WinHttpReceiveResponse(req.0, std::ptr::null_mut()) == 0 { return Err(last_hr()); }
     let mut len = 0u32;
     WinHttpQueryHeaders(req.0, 22, std::ptr::null(), std::ptr::null_mut(), &mut len, std::ptr::null_mut());
@@ -877,16 +904,38 @@ unsafe fn read_body(req: &H, b: &Arc<hc::Body>, label: &str) -> Hr {
 const ABORTED: Hr = 0x8000_4004u32 as i32;
 const CONNECTION_LOST: Hr = 0x8007_2EFEu32 as i32;
 
-unsafe fn transfer(s: &Outgoing) -> Result<Transfer, Hr> {
-    let (conn, req, (version, status, reason, headers)) = open(s)?;
+/// The speed of the connection as downloads of 1 MB and more showed it, kept for the next start (see httpcore::lossless_first).
+fn speed_file() -> Option<std::path::PathBuf> { Some(std::path::PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join("Packages").join("AppleInc.AppleMusicWin_nzyj5cx40ttqa").join("Settings").join("amshim-speed.txt")) }
+fn now() -> u64 { std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs()) }
+fn measured(bytes: usize, since: std::time::Instant) {
+    let us = since.elapsed().as_micros().max(1) as u64;
+    if bytes >= 1 << 20 { if let Some(f) = speed_file() { let _ = std::fs::write(f, format!("{} {}\n", bytes as u64 * 8_000_000 / us, now())); } }
+}
+fn reorder(list: Arc<hc::Body>) -> Arc<hc::Body> {
+    let Some(speed) = speed_file().and_then(|f| std::fs::read_to_string(f).ok()).and_then(|t| hc::parse_speed(&t, now())) else { return list };
+    let Some(new) = list.all().ok().and_then(|b| hc::lossless_first(std::str::from_utf8(&b).ok()?, speed)) else { return list };
+    crate::diag::trace(&format!("http: lossless streams first, the connection was measured at {speed} bit/s"));
+    Arc::new(hc::Body::full(new.into_bytes()))
+}
+
+// A body that can go on from the same byte is not waited for as long as one that cannot.
+unsafe fn stall_limit(req: &H, status: u16, headers: &[(String, String)]) {
+    if hc::can_go_on(status, headers) { WinHttpSetTimeouts(req.0, 0, CONNECT_MS, SEND_MS, STALL_MS); }
+}
+
+unsafe fn transfer(s: &Outgoing, wanted: impl Fn() -> bool) -> Result<Transfer, Hr> {
+    let start = std::time::Instant::now();
+    let (conn, req, (version, status, reason, headers)) = open(s, wanted)?;
     let range = hc::get(&s.headers, "Range").unwrap_or_default();
     if status != 200 || s.method != "GET" || s.url.contains("streamingaudio") { crate::diag::trace(&format!("http: {} {} headers {status} range [{range}] len {:?}", s.method, s.url.split('?').next().unwrap_or(""), hc::get(&headers, "Content-Length"))); }
     let body = Arc::new(hc::Body::new());
     let (b, label) = (body.clone(), format!("{} {} -> {status}", s.method, s.url));
+    let list = status == 200 && s.method == "GET" && s.url.split('?').next().is_some_and(|u| u.ends_with(".m3u8"));
     let again = if s.method == "GET" && s.body.is_empty() { Some((s.clone(), headers.clone())) } else { None };
+    if again.is_some() { stall_limit(&req, status, &headers); }
     std::thread::spawn(move || unsafe {
         let mut link = (req, conn);
-        let mut tries = 0;
+        let (mut tries, mut whole, mut had, mut all) = (0, true, 0, 0);
         let err = 'body: loop {
             let mut err = read_body(&link.0, &b, &label);
             if err == ABORTED { break err; }
@@ -894,20 +943,24 @@ unsafe fn transfer(s: &Outgoing) -> Result<Transfer, Hr> {
             let Some((s, headers)) = &again else { break err };
             let Some((first, last, size)) = hc::missing_part(status, headers, b.len() as u64) else { break err };
             if err >= 0 { err = CONNECTION_LOST; }
+            whole = false;
+            // Four tries without progress end it. A line that keeps stopping but moves on gets there.
+            if b.len() >= had + (64 << 10) { (tries, had) = (0, b.len()); }
             let mut s = s.clone();
             hc::set(&mut s.headers, "Range", &format!("bytes={first}-{last}"));
             loop {
-                tries += 1;
+                (tries, all) = (tries + 1, all + 1);
                 if tries > 4 || Arc::strong_count(&b) == 1 { break 'body err; }
                 crate::diag::trace(&format!("http: {label} broke off after {} bytes ({err:#x}), try {tries} from {first}", b.len()));
-                std::thread::sleep(std::time::Duration::from_millis([0, 500, 1000, 2000][tries - 1]));
-                let Ok((conn, req, (_, status, _, h))) = open(&s) else { continue };
-                if status == 206 && hc::get(&h, "Content-Encoding").is_none() && hc::get(&h, "Content-Range").and_then(hc::parse_content_range).is_some_and(|(_, r, n)| r == Some((first, last)) && n == Some(size)) { link = (req, conn); break; }
+                std::thread::sleep(std::time::Duration::from_millis([if all > 1 { 250 } else { 0 }, 500, 1000, 2000][tries - 1]));
+                let Ok((conn, req, (_, status, _, h))) = open(&s, || Arc::strong_count(&b) > 1) else { continue };
+                if status == 206 && hc::get(&h, "Content-Encoding").is_none() && hc::get(&h, "Content-Range").and_then(hc::parse_content_range).is_some_and(|(_, r, n)| r == Some((first, last)) && n == Some(size)) { stall_limit(&req, status, &h); link = (req, conn); break; }
                 crate::diag::trace(&format!("http: {label} cannot go on, the server answers {status}"));
                 break 'body err;
             }
         };
         drop(link);
+        if err >= 0 && whole { measured(b.len(), start); }
         b.finish(err);
         crate::diag::trace(&format!("http: {label} ({} bytes{})", b.len(), if err < 0 { format!(", failed {err:#x}") } else { String::new() }));
         if let (Some(d), Ok(all)) = (std::env::var_os("AMSHIM_HTTPDUMP"), b.all()) {
@@ -916,7 +969,7 @@ unsafe fn transfer(s: &Outgoing) -> Result<Transfer, Hr> {
             let _ = std::fs::write(std::path::Path::new(&d).join(format!("{}-{n}.body", std::process::id())), &all);
         }
     });
-    Ok(Transfer { status, version, reason, headers, body })
+    Ok(Transfer { status, version, reason, headers, body: if list { reorder(body) } else { body } })
 }
 
 struct Client { filter: P, headers: P }

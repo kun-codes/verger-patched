@@ -4,6 +4,7 @@ pub mod apiinfo;
 pub mod dcomp;
 pub mod dwrite;
 pub mod geom;
+pub mod keep;
 pub mod glob;
 pub mod mui;
 pub mod resample;
@@ -27,6 +28,8 @@ pub mod artwork;
 pub mod heapbase;
 #[cfg(windows)]
 pub mod scaler;
+pub mod surfaces;
+pub mod emptylist;
 #[cfg(windows)]
 pub mod pkgmgr;
 #[cfg(windows)]

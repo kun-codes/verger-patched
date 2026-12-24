@@ -41,7 +41,7 @@ pub unsafe extern "system" fn create_window_ex_w(ex: u32, class: *const u16, nam
         SetWindowPos(h, std::ptr::null_mut(), 0, 0, 0, 0, 0x37);
         crate::pointer::site_created(h as usize);
     }
-    if !h.is_null() && cls == "WinUIDesktopWin32WindowClass" { hook_minimize(); }
+    if !h.is_null() && cls == "WinUIDesktopWin32WindowClass" { hook_minimize(); crate::surfaces::window_made(); }
     h
 }
 
@@ -50,6 +50,7 @@ extern "system" {
     fn SetWindowsHookExW(id: i32, f: unsafe extern "system" fn(i32, usize, isize) -> isize, m: *mut c_void, tid: u32) -> *mut c_void;
     fn CallNextHookEx(h: *mut c_void, code: i32, w: usize, l: isize) -> isize;
     fn IsIconic(h: usize) -> i32;
+    fn IsWindow(h: usize) -> i32;
     fn IsZoomed(h: usize) -> i32;
     fn GetWindowRect(h: usize, r: *mut [i32; 4]) -> i32;
     fn SetWindowPos(h: usize, after: usize, x: i32, y: i32, cx: i32, cy: i32, f: u32) -> i32;
@@ -60,7 +61,8 @@ extern "system" {
 #[link(name = "kernel32")]
 extern "system" { fn GetCurrentThreadId() -> u32; }
 
-static MINIMIZED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+/// Windows that were minimised: the player and the mini player can both be.
+static MINIMIZED: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
 static WOKEN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 const WOKEN_MARK: isize = -1;
 
@@ -75,7 +77,7 @@ unsafe fn remember_place(h: usize) {
     if IsZoomed(h) != 0 && IsIconic(h) == 0 && GetWindowRect(h, &mut r) != 0 { *MAXIMISED.lock().unwrap() = Some((h, r, screen())); }
 }
 unsafe fn put_back(h: usize) {
-    let Some((saved, r, scr)) = MAXIMISED.lock().unwrap().take() else { return };
+    let Some((saved, r, scr)) = MAXIMISED.lock().unwrap().take_if(|m| m.0 == h) else { return };
     let mut now = [0; 4];
     if saved != h || scr != screen() || IsZoomed(h) == 0 || IsIconic(h) != 0 || GetWindowRect(h, &mut now) == 0 || now == r { return; }
     SetWindowPos(h, 0, r[0], r[1], r[2] - r[0], r[3] - r[1], 0x214);
@@ -94,13 +96,12 @@ unsafe fn hook_minimize() {
 unsafe extern "system" fn minimize_cbt(code: i32, w: usize, l: isize) -> isize {
     use std::sync::atomic::Ordering::Relaxed;
     if code == 1 {
-        if matches!(l & 0xffff, 3 | 9 | 10) { PostMessageW(w, 0, IsIconic(w) as usize, PLACE_MARK); } else { remember_place(w); }
+        if matches!(l & 0xffff, 1 | 3 | 4 | 9 | 10) { PostMessageW(w, 0, IsIconic(w) as usize, PLACE_MARK); } else { remember_place(w); }
     }
     match code {
-        1 if matches!(l, 2 | 6 | 7 | 11) => MINIMIZED.store(w, Relaxed),
+        1 if matches!(l, 2 | 6 | 7 | 11) => { let mut m = MINIMIZED.lock().unwrap(); m.retain(|&h| h != w && IsWindow(h) != 0); m.push(w); }
         8 if w & 0xfff0 == 0xf120 && l == 0 => {
-            let h = MINIMIZED.load(Relaxed);
-            if h != 0 && IsIconic(h) != 0 { return 1; }
+            if MINIMIZED.lock().unwrap().iter().any(|&h| IsIconic(h) != 0) { return 1; }
         }
         8 if w & 0xfff0 == 0xf120 && l == WOKEN_MARK && IsIconic(WOKEN.swap(0, Relaxed)) == 0 => return 1,
         _ => {}
@@ -114,9 +115,11 @@ unsafe extern "system" fn minimize_wake(code: i32, w: usize, l: isize) -> isize 
         let m = &*(l as *const [usize; 4]);
         if m[1] as u32 == 0 && m[3] as isize == PLACE_MARK {
             put_back(m[0]);
+            crate::screen::back(m[0]);
             if m[2] != 0 { *UNSURE.lock().unwrap() = Some(cursor()); }
         }
-        if m[1] as u32 == 0x50 && m[0] != 0 && MINIMIZED.compare_exchange(m[0], 0, Relaxed, Relaxed).is_ok() && IsIconic(m[0]) != 0 {
+        let known = m[1] as u32 == 0x50 && { let mut l = MINIMIZED.lock().unwrap(); let n = l.len(); l.retain(|&h| h != m[0]); l.len() < n };
+        if known && IsIconic(m[0]) != 0 {
             WOKEN.store(m[0], Relaxed);
             PostMessageW(m[0], 0x112, 0xf120, WOKEN_MARK);
         }
@@ -124,10 +127,12 @@ unsafe extern "system" fn minimize_wake(code: i32, w: usize, l: isize) -> isize 
     CallNextHookEx(std::ptr::null_mut(), code, w, l)
 }
 
-// When a minimised window comes back, Wine works out the pointer's place with the minimised window's size and is wrong until the
-// mouse moves: a click on "minimise" closed the app. The right place is not known here, so clicks before the first move are dropped.
+// When a minimised window comes back, the desktop scales it up for 0.4 s and tells the pointer's place in the middle of that, up to
+// hundreds of pixels off: a click on "minimise" closed the app. linux/wlqueue.c asks again half a second later and says when the place
+// is right (WM_POINTER_PLACE). Clicks before that, or before the first move of the mouse, are dropped.
 static UNSURE: std::sync::Mutex<Option<[i32; 2]>> = std::sync::Mutex::new(None);
 unsafe fn cursor() -> [i32; 2] { let mut p = [0; 2]; GetCursorPos(&mut p); p }
+pub fn pointer_known() { *UNSURE.lock().unwrap() = None; }
 pub unsafe fn drop_click(msg: u32) -> bool {
     if !matches!(msg, 0xa0..=0xad | 0x200..=0x20d) { return false; }
     let mut u = UNSURE.lock().unwrap();

@@ -29,6 +29,51 @@ pub unsafe fn hook(m: *mut u8) {
         ORIG.store(*e, Relaxed);
         crate::diag::patch(e as *mut u8, &(change_view as *const () as usize).to_le_bytes());
     }
+    for rva in WHEEL_SLOTS {
+        let e = m.add(rva) as *mut usize;
+        if *e != m.add(ON_WHEEL) as usize { crate::diag::trace("wheel: vtable not found, rows take the wheel from the page"); continue; }
+        ORIG_WHEEL.store(*e, Relaxed);
+        crate::diag::patch(e as *mut u8, &(on_wheel as *const () as usize).to_le_bytes());
+    }
+}
+
+/// ScrollViewer::OnPointerWheelChanged in the two IControlOverrides tables. Apple's rows (AMP.UI.Controls.dll, ShelfView) forbid vertical
+/// scrolling and mean a normal wheel to move the page: they switch horizontal scrolling off at each turn of it. Here the row still took
+/// it and went sideways. A list that forbids vertical scrolling now leaves the vertical wheel to what lies behind it.
+const WHEEL_SLOTS: [usize; 2] = [0xa9acd0, 0xa9c500];
+const ON_WHEEL: usize = 0x897100;
+const IID_ISCROLLVIEWER: Guid = Guid(0x1dc28c2e, 0x996c, 0x5394, [0x89, 0xc3, 0x4d, 0xc6, 0x56, 0xb4, 0xad, 0x46]);
+static ORIG_WHEEL: AtomicUsize = AtomicUsize::new(0);
+
+unsafe fn get<T: Default>(o: *mut Obj, i: usize) -> Option<T> {
+    let mut v = T::default();
+    (slot::<unsafe extern "system" fn(*mut Obj, *mut T) -> Hr>(o, i)(o, &mut v) >= 0).then_some(v)
+}
+unsafe fn is_vertical(args: *mut Obj) -> bool {
+    let mut point = std::ptr::null_mut();
+    if slot::<unsafe extern "system" fn(*mut Obj, *mut Obj, *mut *mut Obj) -> Hr>(args, 11)(args, std::ptr::null_mut(), &mut point) < 0 || point.is_null() { return false; }
+    let mut props: *mut Obj = std::ptr::null_mut();
+    slot::<unsafe extern "system" fn(*mut Obj, *mut *mut Obj) -> Hr>(point, 11)(point, &mut props);
+    release(point);
+    if props.is_null() { return false; }
+    let sideways = get::<u8>(props, 10);
+    release(props);
+    sideways == Some(0)
+}
+unsafe extern "system" fn on_wheel(this: *mut Obj, args: *mut Obj) -> Hr {
+    if !args.is_null() {
+        let sv = qi(this, &IID_ISCROLLVIEWER);
+        if !sv.is_null() {
+            let (across, down) = (get::<i32>(sv, 24), get::<i32>(sv, 26));   // HorizontalScrollMode, VerticalScrollMode: 0 = disabled
+            release(sv);
+            if down == Some(0) && is_vertical(args) {
+                static N: AtomicUsize = AtomicUsize::new(0);
+                if N.fetch_add(1, Relaxed) < 6 { crate::diag::trace(&format!("wheel: left to the page by a row, its horizontal scroll mode {across:?}")); }
+                return S_OK;
+            }
+        }
+    }
+    std::mem::transmute::<usize, unsafe extern "system" fn(*mut Obj, *mut Obj) -> Hr>(ORIG_WHEEL.load(Relaxed))(this, args)
 }
 
 unsafe fn get_f64(o: *mut Obj, i: usize) -> Option<f64> {
@@ -65,4 +110,36 @@ unsafe extern "system" fn tick(_: usize, _: u32, _: usize, _: u32) {
         for k in kept { if a.iter().any(|e| e.sv == k.sv) { release(k.sv) } else { a.push(k) } }
         if a.is_empty() { KillTimer(0, TIMER.replace(0)); }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    static MODES: [AtomicUsize; 3] = [AtomicUsize::new(2), AtomicUsize::new(0), AtomicUsize::new(0)];   // horizontal and vertical scroll mode, horizontal wheel
+    static PASSED: AtomicUsize = AtomicUsize::new(0);
+    static REFS: AtomicUsize = AtomicUsize::new(0);
+    static mut OBJ: Obj = Obj { vtbl: std::ptr::null() };
+    unsafe extern "system" fn query(o: *mut Obj, iid: *const Guid, out: *mut *mut Obj) -> Hr { if *iid != IID_ISCROLLVIEWER { return E_NOINTERFACE; } REFS.fetch_add(1, Relaxed); *out = o; S_OK }
+    unsafe extern "system" fn free(_: *mut Obj) -> u32 { REFS.fetch_sub(1, Relaxed); 1 }
+    unsafe extern "system" fn mode<const I: usize>(_: *mut Obj, v: *mut i32) -> Hr { *v = MODES[I].load(Relaxed) as i32; S_OK }
+    unsafe extern "system" fn sideways(_: *mut Obj, v: *mut u8) -> Hr { *v = MODES[2].load(Relaxed) as u8; S_OK }
+    unsafe extern "system" fn original(_: *mut Obj, _: *mut Obj) -> Hr { PASSED.fetch_add(1, Relaxed); 7 }
+    // slot 11 is GetCurrentPoint(element, out) of the arguments and get_Properties(out) of the point
+    unsafe extern "system" fn point(_: *mut Obj, _: *mut Obj, out: *mut *mut Obj) -> Hr { REFS.fetch_add(1, Relaxed); *out = &raw mut POINT; S_OK }
+    unsafe extern "system" fn props(_: *mut Obj, out: *mut *mut Obj) -> Hr { REFS.fetch_add(1, Relaxed); *out = &raw mut OBJ; S_OK }
+    static mut POINT: Obj = Obj { vtbl: std::ptr::null() };
+    static mut ARGS: Obj = Obj { vtbl: std::ptr::null() };
+    #[test]
+    fn wheel_over_a_row() { unsafe {
+        let table = |eleven: *const ()| { let mut t = vec![std::ptr::null(); 30]; t[0] = query as *const (); t[2] = free as *const (); t[10] = sideways as *const (); t[11] = eleven; t[24] = mode::<0> as *const (); t[26] = mode::<1> as *const (); Vec::leak(t).as_ptr() };
+        OBJ.vtbl = table(std::ptr::null()); POINT.vtbl = table(props as *const ()); ARGS.vtbl = table(point as *const ());
+        ORIG_WHEEL.store(original as *const () as usize, Relaxed);
+        let turn = |across: usize, down: usize, side: usize| { for (m, v) in MODES.iter().zip([across, down, side]) { m.store(v, Relaxed); } let before = PASSED.load(Relaxed); let r = on_wheel(&raw mut OBJ, &raw mut ARGS); (r, PASSED.load(Relaxed) - before) };
+        assert_eq!(turn(2, 0, 0), (S_OK, 0));   // a row, normal wheel: left to the page
+        assert_eq!(turn(0, 0, 0), (S_OK, 0));
+        assert_eq!(turn(2, 0, 1), (7, 1));      // a row, wheel to the side: the row
+        assert_eq!(turn(2, 1, 0), (7, 1));      // a page
+        assert_eq!(turn(0, 2, 0), (7, 1));
+        assert_eq!(REFS.load(Relaxed), 0);
+    } }
 }

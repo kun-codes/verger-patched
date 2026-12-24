@@ -136,7 +136,7 @@ unsafe fn peek(a: usize, n: usize) -> Vec<usize> {
     v
 }
 
-fn tracing() -> bool {
+pub fn tracing() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("AMSHIM_TRACE").is_some())
 }

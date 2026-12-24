@@ -130,8 +130,97 @@ pub fn missing_part(status: u16, headers: &[(String, String)], got: u64) -> Opti
     if got < len { Some((first + got, first + len - 1, size)) } else { None }
 }
 
+/// What the last big download measured: bits per second, and when (seconds since 1970). Written as "<bits> <time>".
+pub fn parse_speed(text: &str, now: u64) -> Option<u64> {
+    let (bits, at) = text.trim().split_once(' ')?;
+    let (bits, at): (u64, u64) = (bits.parse().ok()?, at.parse().ok()?);
+    if at <= now && now - at < 7 * 86400 { Some(bits) } else { None }
+}
+
+/// The player starts the first song with the first stream of the list, which is lossy, because it has measured nothing yet.
+/// With a connection measured at ten times what the best lossless stream needs (its first ten seconds are there in one), this
+/// puts the lossless streams first, the best one at the top. None: leave the list alone. The length stays the same.
+pub fn lossless_first(list: &str, speed: u64) -> Option<String> {
+    if !list.starts_with("#EXTM3U") { return None; }
+    let mut lines: Vec<&str> = list.split('\n').collect();
+    let at: Vec<usize> = (0..lines.len().saturating_sub(1)).filter(|&i| lines[i].starts_with("#EXT-X-STREAM-INF:")).collect();
+    if at.iter().any(|&i| lines[i + 1].starts_with('#') || lines[i + 1].trim().is_empty()) { return None; }
+    let field = |l: &str, name: &str| l.split([':', ',']).find_map(|f| f.strip_prefix(name)).map(|v| v.trim().trim_matches('"').to_string());
+    // (0, minus the bandwidth) for a lossless stream, (1, 0) for the others, which keep their order
+    let rank = |i: usize| if field(lines[i], "CODECS=").is_some_and(|c| c == "alac" || c == "qlac") {
+        field(lines[i], "BANDWIDTH=").and_then(|b| b.parse::<i64>().ok()).map(|b| (0, -b))
+    } else { Some((1, 0)) };
+    let mut order = at.iter().map(|&i| Some((rank(i)?, i))).collect::<Option<Vec<_>>>()?;
+    order.sort_by_key(|e| e.0);
+    let best = match order.first() { Some(((0, b), _)) => b.unsigned_abs(), _ => return None };
+    if speed / 10 < best { return None; }
+    let moved: Vec<(&str, &str)> = order.iter().map(|e| (lines[e.1], lines[e.1 + 1])).collect();
+    for (&i, m) in at.iter().zip(moved) { (lines[i], lines[i + 1]) = m; }
+    Some(lines.join("\n"))
+}
+
+/// Whether a GET that got no answer is sent again. `took`: this try, `waited`: all tries so far, in ms.
+pub fn send_again(hr: i32, tries: u32, took: u64, waited: u64) -> bool {
+    match hr as u32 {
+        // no connection, or a TLS handshake that stands still
+        0x8007_2EE2 | 0x8007_2F7D if took >= 3_000 => waited < 19_000,
+        // cut off at once: mostly a kept connection that the server closed at the moment it was used again
+        0x8007_2F7D | 0x8007_2F78 | 0x8007_2EFE | 0x8007_2746 | 0x8007_2745 => tries < 2 && took < 3_000,
+        _ => false,
+    }
+}
+
+/// Whether the server can send the rest of a body that breaks off: it says so, or it just did. Others answer from the start again.
+pub fn can_go_on(status: u16, headers: &[(String, String)]) -> bool {
+    missing_part(status, headers, 0).is_some() && (status == 206 || get(headers, "Accept-Ranges").is_some_and(|v| v.trim().eq_ignore_ascii_case("bytes")))
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn can_go_on() {
+        let h = |l: &[(&str, &str)]| l.iter().map(|(a, b)| (a.to_string(), b.to_string())).collect::<Vec<_>>();
+        assert!(super::can_go_on(200, &h(&[("Content-Length", "10"), ("Accept-Ranges", "bytes")])));
+        assert!(super::can_go_on(206, &h(&[("Content-Length", "10"), ("Content-Range", "bytes 0-9/20")])));
+        assert!(!super::can_go_on(200, &h(&[("Content-Length", "10")])));
+        assert!(!super::can_go_on(200, &h(&[("Content-Length", "10"), ("Accept-Ranges", "none")])));
+        assert!(!super::can_go_on(200, &h(&[("Content-Length", "10"), ("Accept-Ranges", "bytes"), ("Content-Encoding", "gzip")])));
+    }
+    #[test]
+    fn speed_kept_with_its_age() {
+        assert_eq!(super::parse_speed("90000000 1000\n", 1000 + 86400), Some(90_000_000));
+        assert_eq!(super::parse_speed("90000000 1000", 1000 + 7 * 86400), None);   // too old
+        assert_eq!(super::parse_speed("90000000 2000", 1000), None);               // the clock was changed
+        assert_eq!(super::parse_speed("", 1000), None);
+        assert_eq!(super::parse_speed("x y", 1000), None);
+    }
+    #[test]
+    fn lossless_first_only_on_a_fast_line() {
+        let v = |bw: u32, c: &str, n: &str| format!("#EXT-X-STREAM-INF:AVERAGE-BANDWIDTH=1,BANDWIDTH={bw},CODECS=\"{c}\",AUDIO=\"{n}\"\n{n}.m3u8\n");
+        let (aac, low, high) = (v(270_000, "mp4a.40.2", "aac"), v(1_072_000, "alac", "cd"), v(9_000_000, "alac", "hires"));
+        let head = "#EXTM3U\n#EXT-X-SESSION-KEY:METHOD=X,URI=\"k\"\n";
+        let list = format!("{head}{aac}{low}#EXT-X-SESSION-DATA:DATA-ID=\"d\"\n{high}");
+        let want = format!("{head}{high}{low}#EXT-X-SESSION-DATA:DATA-ID=\"d\"\n{aac}");
+        assert_eq!(super::lossless_first(&list, 90_000_000).as_deref(), Some(want.as_str()));
+        assert_eq!(want.len(), list.len());
+        assert_eq!(super::lossless_first(&list, 89_999_990), None);                           // not fast enough for the best one
+        assert_eq!(super::lossless_first(&format!("{head}{aac}"), 90_000_000), None);         // nothing lossless
+        assert_eq!(super::lossless_first("#EXTM3U\n#EXTINF:6,\na.m4s\n", 90_000_000), None);  // the list of one stream
+        assert_eq!(super::lossless_first(&list.replace("cd.m3u8", "#x"), 90_000_000), None);  // not the form it knows
+        assert_eq!(super::lossless_first("{}", 90_000_000), None);
+        let crlf = list.trim_end().replace('\n', "\r\n");
+        assert_eq!(super::lossless_first(&crlf, 90_000_000).unwrap().len(), crlf.len());
+    }
+    #[test]
+    fn send_again() {
+        let f = |hr: u32, tries, took, waited| super::send_again(hr as i32, tries, took, waited);
+        assert!(f(0x8007_2EE2, 1, 4_000, 4_000) && f(0x8007_2EE2, 4, 4_000, 16_100), "no connection: until the old limit of 20 s");
+        assert!(!f(0x8007_2EE2, 5, 4_000, 20_100) && !f(0x8007_2F7D, 2, 15_000, 21_000));
+        assert!(f(0x8007_2F78, 1, 2, 2) && !f(0x8007_2F78, 2, 2, 4), "cut off: once more");
+        assert!(f(0x8007_2F7D, 1, 6_000, 6_000) && f(0x8007_2F7D, 1, 50, 50) && !f(0x8007_2F7D, 2, 50, 100), "a server that refuses TLS is not asked again and again");
+        assert!(!f(0x8007_274C, 1, 21_000, 21_000), "the response was waited for long enough");
+        assert!(!f(0x8007_2F8F, 1, 5, 5) && !f(0x8007_2EFD, 1, 5, 5) && !f(0x8007_2EE7, 1, 5, 5), "bad certificate, refused, no such name: as before");
+    }
     #[test]
     fn cookie_matching() {
         let c = |n: &str, d: &str, p: &str| super::Cookie { name: n.into(), value: "v".into(), domain: d.into(), path: p.into() };

@@ -1,5 +1,6 @@
 #!/bin/bash
 # hang-watch.sh [PID]: watches one copy of Apple Music and writes down what it was waiting for when its window hangs.
+# hang-watch.sh --threads PID | --locks PID: only prints where its threads stand | where Wine's locks lie, for stacks.exe.
 # Every 10 seconds it looks at the two threads a window needs (about 0.04 s of CPU):
 #   window   the one that draws and takes clicks: alive.exe sends it a message
 #   events   the one in which Wine reads what the desktop sends. It also answers GNOME's "is it still there?", so GNOME's
@@ -14,7 +15,7 @@
 {
 H="$(cd "$(dirname "$0")" && pwd)"; V="$(dirname "$H")"
 EVERY=${HANG_EVERY:-10}; K="$V/logs/kept"; NOTE="$V/logs/hang-watch.txt"
-pid=${1:-}
+case ${1:-} in --*) pid=${2:-0};; *) pid=${1:-};; esac
 if [ -z "$pid" ]; then
   for p in $(pgrep -u "$UID" -x AppleMusic.exe); do
     tr '\0' '\n' 2>/dev/null <"/proc/$p/environ" | grep -qxF "WINEPREFIX=$V/prefix" && { pid=$p; break; }
@@ -24,6 +25,23 @@ proc() {   # state and start time of the process, without starting a program
   local l; [ -n "$pid" ] && read -r l <"/proc/$pid/stat" 2>/dev/null || return 1
   l=${l##*) }; set -f; set -- $l; set +f; state=$1; birth=${20}
 }
+switches() { awk '/ctxt/{s+=$2} END{print s+0}' "$1/status"; }
+threads() {   # the last number is how often the thread has run: it shows who still moves
+  local t; echo "thread name state wait switches"
+  for t in /proc/"$pid"/task/[0-9]*; do
+    echo "${t##*/} $(tr ' ' '_' <"$t/comm") $(awk '/^State/{print $2}' "$t/status") $(cat "$t/wchan") $(switches "$t")"
+  done 2>/dev/null
+}
+locks() {   # for stacks.exe: where Wine's own locks lie in this process, as name+offset@address (two locks have the same name); it
+            # prints which thread holds each. Needs nm (binutils)
+  local so l f; for so in win32u winewayland; do
+    l=$(grep -m1 "/x86_64-unix/$so\.so$" "/proc/$pid/maps") || continue; f="/${l#*/}"; l=$((16#${l%%-*}))
+    nm "$f" | while read -r a _ n; do
+      case $n in user_mutex|surfaces_lock|display_lock|win_data_mutex) printf '%s+%x@%x ' "$so.$n" $((16#$a)) $((16#$a + l));; esac
+    done
+  done 2>/dev/null
+}
+case ${1:-} in --threads) threads; exit;; --locks) locks; exit;; esac   # start.sh, for the record of a "Force quit"
 proc || exit 0; start=$birth
 here() { proc && [ "$birth" = "$start" ] && [ "$state" != Z ] && [ "$state" != X ]; }   # this very process, still running
 mkdir -p "$K"; LOCK="$V/logs/.hang-watch.$pid"; exec 6>>"$LOCK"; flock -n 6 || exit 0     # one recorder per copy of the app
@@ -34,7 +52,6 @@ agent() {   # an audio process of this copy's Wine prefix still runs
   done; return 1
 }
 say() { echo "$(date '+%F %T') $*" >>"$NOTE"; }
-switches() { awk '/ctxt/{s+=$2} END{print s+0}' "$1/status"; }
 find_reader() {   # the only thread with the app's own name that waits in poll()
   local t c l=; for t in /proc/"$pid"/task/*; do
     c=$(cat "$t/comm"); [ "$c" = verger-events ] && { echo "$t"; return; }
@@ -61,14 +78,9 @@ look() {   # sets window and events to ok, STUCK, none (no window yet or any mor
     seen=$s
   fi
 }
-threads() {   # the last number is how often the thread has run: it shows who still moves
-  local t; echo "thread name state wait switches"
-  for t in /proc/"$pid"/task/[0-9]*; do
-    echo "${t##*/} $(tr ' ' '_' <"$t/comm") $(awk '/^State/{print $2}' "$t/status") $(cat "$t/wchan") $(switches "$t")"
-  done 2>/dev/null
-}
 stacks() {   # not killed when it takes long: the threads it has just stopped for reading would stay stopped
-  local s i; WINEDEBUG=-all "$V/env.sh" wine "$H/stacks.exe" AppleMusic.exe AMPLibraryAgent.exe 2>/dev/null 5<&- 6>&- & s=$!
+  local s i; command -v nm >/dev/null || echo "(who holds Wine's locks is missing: nm is not installed, it is in the package binutils)"
+  WINEDEBUG=-all "$V/env.sh" wine "$H/stacks.exe" $(locks) AppleMusic.exe AMPLibraryAgent.exe 2>/dev/null 5<&- 6>&- & s=$!
   for i in $(seq 40); do kill -0 $s 2>/dev/null || return 0; sleep 0.5; done; echo "(the list takes longer than 20 s)"
 }
 record() {

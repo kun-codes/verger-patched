@@ -1,4 +1,4 @@
-import os, signal, socket, subprocess, sys, threading
+import os, signal, socket, subprocess, sys, threading, time
 from gi.repository import Gio, GLib
 import quality
 
@@ -31,7 +31,7 @@ BUTTON = {"Play": 0, "Pause": 1, "Stop": 2, "Next": 6, "Previous": 7}
 
 sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
 sock.bind(("127.0.0.1", 0))
-state = {"peer": None, "status": "Stopped", "meta": ("", "", "", ""), "track": 0, "conn": None, "quality": None}
+state = {"peer": None, "status": "Stopped", "meta": ("", "", "", ""), "track": 0, "conn": None, "quality": None, "idle": None, "played": None, "since": 0}
 
 
 def metadata():
@@ -83,6 +83,17 @@ def received(fd, cond):
     if len(parts) != 5:
         return True
     status, meta = STATUS.get(int(parts[0]) if parts[0].isdigit() else 0, "Stopped"), tuple(parts[1:])
+    # With nothing loaded the app still answers "Play" with "Playing", before it looks for a song. Its title is then the one it shows
+    # when nothing is loaded ("Not Playing", in the language of the app); with a song the app sends the song's own title too.
+    now = time.monotonic()
+    if state["status"] == "Playing" and now - state["since"] >= 3:   # a song: the title of "nothing loaded" never plays that long
+        state["played"] = state["meta"]
+    if status == "Stopped" and not any(meta[1:]) and meta != state["played"]:
+        state["idle"] = meta
+    elif status == "Playing" and meta == state["idle"]:
+        status = "Stopped"
+    if (status, meta) != (state["status"], state["meta"]):
+        state["since"] = now
     if meta != state["meta"]:
         state["track"] += 1
     state["status"], state["meta"] = status, meta
