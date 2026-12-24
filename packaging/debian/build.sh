@@ -57,5 +57,6 @@ work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 
 mkdir -p "$work/DEBIAN" "$(dirname "$OUT")"
+chmod 755 "$work" "$work/DEBIAN"   # mktemp and a strict umask leave them closed, which dpkg-deb refuses
 sed "s|@DEPENDS@|$deps|" "$D/control.in" > "$work/DEBIAN/control"
 dpkg-deb --root-owner-group --build "$work" "$OUT"

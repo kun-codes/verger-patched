@@ -2,10 +2,10 @@ Package: verger
 Version: 1.0.0
 Section: misc
 Priority: optional
-Architecture: amd64
+Architecture: all
 Maintainer: Verger contributors <verger@localhost>
 Depends: @DEPENDS@
-Homepage: https://github.com/kun-codes/verger-patched
+Homepage: https://github.com/naholav/verger-patched
 Description: dependencies for Verger, patched
  Empty metapackage that tracks the system packages required by Verger.
  It does not contain the application, Wine, or an Apple Music prefix.

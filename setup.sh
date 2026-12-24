@@ -66,7 +66,7 @@ install_arch_deps() {
   rm -rf "$build"
   mkdir -p "$build"
   cp "$D/packaging/arch/PKGBUILD" "$build/PKGBUILD"
-  (cd "$build" && makepkg --syncdeps --install)
+  (cd "$build" && makepkg --syncdeps --install --needed)
 }
 
 install_debian_deps() {

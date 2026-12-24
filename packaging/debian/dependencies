@@ -8,7 +8,7 @@ mingw-w64-tools
 python3-fonttools
 python3-gi
 unzip
-p7zip-full
+p7zip-full|7zip
 cabextract
 curl
 xz-utils

@@ -164,7 +164,7 @@ The first 4 to 5 seconds of the first song after a start are AAC, then the app c
 
 Logs go to `logs/` and include account traces: read them before sharing. They grow by about 20 MB per hour of playing; only the last two starts are kept. The log of a start that crashed, stalled, or was replaced because its window was frozen is copied to `logs/kept/` (the newest ten stay), for a stall or a freeze with a list of where every thread stood: that is what to attach to a report, after you have read it. When the window stops answering while the app runs, `linux/hang-watch.sh` (started by `linux/start.sh`; it only looks, every 10 seconds) writes such a list to `logs/kept/*-hung.stacks.txt`, and the log of that run next to it after the app has ended; its notes are in `logs/hang-watch.txt`. `./record-audio.sh` saves what the app plays as FLAC in `recordings/`, to check the quality in a spectrum analyzer such as Spek.
 
-To uninstall, run `linux/install.sh --undo` (it removes the launcher), then delete the folder. Everything else, including your Apple session, lives inside it. If you changed PipeWire, delete that file too.
+To uninstall, run `linux/install.sh --undo` (it removes the launcher), then delete the folder. The system packages that only Verger needed go with `sudo apt autoremove --purge verger` or `sudo pacman -Rs verger`. Everything else, including your Apple session, lives inside it. If you changed PipeWire, delete that file too.
 
 ## Troubleshooting
 

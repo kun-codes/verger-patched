@@ -4,8 +4,8 @@ pkgname=verger
 pkgver=1.0.0
 pkgrel=1
 pkgdesc='Dependencies for Verger, patched (metapackage)'
-arch=('x86_64')
-url='https://github.com/kun-codes/verger-patched'
+arch=('any')
+url='https://github.com/naholav/verger-patched'
 license=('PolyForm-Noncommercial-1.0.0')
 
 depends=(
