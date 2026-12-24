@@ -76,7 +76,7 @@ cd verger-patched
 
 The script does everything in one go and can be run again safely:
 
-1. installs the build tools and libraries with your package manager (it asks for `sudo`);
+1. installs the build tools and libraries through a dependency-only `verger` metapackage (it asks for `sudo`);
 2. downloads Wine 11.18 staging-tkg ([Kron4ek](https://github.com/Kron4ek/Wine-Builds), checksum pinned) into `wine/`;
 3. unpacks the app into `app/`;
 4. fetches the three Microsoft components described in [`stubs/redist/README.md`](stubs/redist/README.md);
@@ -87,9 +87,9 @@ About 2 GB of disk space is needed.
 
 ### Your distribution
 
-**Arch Linux and derivatives**: nothing to prepare, `setup.sh` uses `pacman`. If you have the `rust` package, accept its replacement by `rustup`.
+**Arch Linux and derivatives**: nothing to prepare. `setup.sh` installs the standard `base-devel` metapackage when needed, then builds and installs the dependency-only `verger` metapackage from `packaging/arch/PKGBUILD` with `makepkg` and `pacman`. If you have the `rust` package, accept its replacement by `rustup`.
 
-**Debian, Ubuntu and derivatives**: nothing to prepare, `setup.sh` uses `apt`. When your release has no `rustup` package, the script installs it from rustup.rs.
+**Debian, Ubuntu and derivatives**: nothing to prepare. `setup.sh` builds a local `verger` metapackage from `packaging/debian/` and installs it with `apt`. When your release has no `rustup` package, the script installs it from rustup.rs.
 
 **NixOS**: `setup.sh`, `env.sh` and `apple-music.sh` enter the FHS environment from `shell.nix` on their own. Add this to `configuration.nix`, then `sudo nixos-rebuild switch`:
 
