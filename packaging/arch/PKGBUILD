@@ -1,0 +1,42 @@
+# Maintainer: Verger contributors
+
+pkgname=verger
+pkgver=1.0.0
+pkgrel=1
+pkgdesc='Dependencies for Verger, patched (metapackage)'
+arch=('x86_64')
+url='https://github.com/kun-codes/verger-patched'
+license=('PolyForm-Noncommercial-1.0.0')
+
+depends=(
+  'rustup'
+  'gcc'
+  'mingw-w64-gcc'
+  'zenity'
+  'python-fonttools'
+  'python-gobject'
+  'unzip'
+  '7zip'
+  'cabextract'
+  'curl'
+  'xz'
+  'git'
+  'libpulse'
+  'ffmpeg'
+  'flac'
+  'noto-fonts'
+  'noto-fonts-cjk'
+  'freetype2'
+  'fontconfig'
+  'gnutls'
+  'vulkan-icd-loader'
+  'wayland'
+  'libxkbcommon'
+  'alsa-lib'
+  'mesa'
+  'libunwind'
+)
+
+package() {
+  :
+}

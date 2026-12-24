@@ -58,37 +58,36 @@ get() {
   fi
 }
 
-apt_pick() {
-  local p alt out=()
-  for p in "$@"; do
-    for alt in ${p//|/ }; do
-      if apt-cache show "$alt" >/dev/null 2>&1; then out+=("$alt"); break; fi
-    done
-  done
-  echo "${out[@]}"
+install_arch_deps() {
+  local build="$DL/arch-metapackage"
+  say "Packages (base-devel and verger via pacman)"
+  command -v makepkg >/dev/null || die "'makepkg' not found: install pacman, or run ./setup.sh --no-deps"
+  sudo pacman -S --needed base-devel
+  rm -rf "$build"
+  mkdir -p "$build"
+  cp "$D/packaging/arch/PKGBUILD" "$build/PKGBUILD"
+  (cd "$build" && makepkg --syncdeps --install)
+}
+
+install_debian_deps() {
+  local package="$DL/verger.deb"
+  say "Packages (verger via apt)"
+  sudo apt-get update
+  bash "$D/packaging/debian/build.sh" "$package"
+  sudo apt-get install -y --no-install-recommends --reinstall "$package"
+  if ! command -v rustup >/dev/null; then
+    curl --proto '=https' -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain none --no-modify-path
+  fi
 }
 
 install_deps() {
   . /etc/os-release
   case " ${ID:-} ${ID_LIKE:-} " in
     *" arch "*)
-      say "Packages (pacman)"
-      sudo pacman -S --needed rustup gcc mingw-w64-gcc zenity python-fonttools python-gobject unzip 7zip cabextract curl xz git \
-        libpulse ffmpeg flac noto-fonts noto-fonts-cjk \
-        freetype2 fontconfig gnutls vulkan-icd-loader wayland libxkbcommon alsa-lib mesa libunwind
+      install_arch_deps
       ;;
     *" debian "*|*" ubuntu "*)
-      say "Packages (apt)"
-      sudo apt-get update
-      sudo apt-get install -y --no-install-recommends $(apt_pick \
-        gcc libc6-dev zenity gcc-mingw-w64-x86-64 binutils-mingw-w64-x86-64 mingw-w64-x86-64-dev mingw-w64-tools \
-        python3-fonttools python3-gi unzip p7zip-full cabextract curl xz-utils git ca-certificates \
-        pulseaudio-utils ffmpeg flac fonts-noto-core fonts-noto-cjk \
-        libfreetype6 libfontconfig1 'libgnutls30t64|libgnutls30' libvulkan1 libwayland-client0 \
-        libxkbcommon0 libpulse0 'libasound2t64|libasound2' libgl1 'libunwind8|libunwind-18' rustup)
-      if ! command -v rustup >/dev/null; then
-        curl --proto '=https' -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain none --no-modify-path
-      fi
+      install_debian_deps
       ;;
     *)
       die "unknown distribution '${ID:-?}': install the packages listed in the README, then run ./setup.sh --no-deps"
